@@ -16,7 +16,9 @@ sys.path.insert(0, str(GENERATION_ROOT))
 
 from experiments.bimanbodex_dgn2k.contracts import (  # noqa: E402
     BENCH_SHADOW_JOINT_NAMES,
+    BENCH_SHADOW_JOINT_LIMITS,
     DEX_SHADOW_JOINT_NAMES,
+    bench_to_dex_joints,
     compose_world_hand_pose,
     dex_to_bench_joints,
     discover_scene_paths,
@@ -108,6 +110,26 @@ class BimanBODexDGN2kContractTest(unittest.TestCase):
         self.assertEqual(mapped[index], 0.0)
         self.assertAlmostEqual(clip_delta[index], 0.0025)
 
+    def test_shadow_mapping_round_trip_for_unclipped_values(self):
+        bench_values = np.asarray(
+            [
+                0.5 * sum(BENCH_SHADOW_JOINT_LIMITS[name])
+                for name in BENCH_SHADOW_JOINT_NAMES
+            ]
+        )
+        dex_values = bench_to_dex_joints(bench_values)
+        np.testing.assert_allclose(
+            dex_to_bench_joints(dex_values), bench_values, rtol=0.0, atol=1e-8
+        )
+
+    def test_shadow_reverse_mapping_preserves_exported_clipped_values(self):
+        dex_values = np.zeros(len(DEX_SHADOW_JOINT_NAMES), dtype=np.float64)
+        dex_values[DEX_SHADOW_JOINT_NAMES.index("robot0:MFJ0")] = -0.01
+        bench_values = dex_to_bench_joints(dex_values)
+        recovered = bench_to_dex_joints(bench_values)
+        round_trip = dex_to_bench_joints(recovered)
+        np.testing.assert_array_equal(round_trip, bench_values)
+
     def test_world_hand_pose_uses_world_object_times_object_hand(self):
         half_angle = np.pi / 4.0
         object_pose = np.array([1.0, 0.0, 0.0, np.cos(half_angle), 0.0, 0.0, np.sin(half_angle)])
@@ -177,6 +199,7 @@ class BimanBODexDGN2kContractTest(unittest.TestCase):
         self.assertEqual(config["optimizer"]["w_pen"], 100.0)
         self.assertEqual(config["optimizer"]["w_spen"], 10.0)
         self.assertEqual(config["optimizer"]["w_joints"], 1.0)
+        self.assertEqual(config["trace"], {"enabled": False, "cadence": 100})
 
 
 if __name__ == "__main__":
