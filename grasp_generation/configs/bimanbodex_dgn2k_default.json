@@ -1,0 +1,57 @@
+{
+  "schema_version": "dexgraspnet.dgn2k.config.v1",
+  "experiment": "heur_fix_dgn2k_shadow",
+  "generation": {
+    "candidates_per_scene": 20,
+    "max_total_batch_size": 1000,
+    "n_contact": 4,
+    "seed": 1,
+    "surface_samples": 2000
+  },
+  "initialization": {
+    "distance_lower": 0.2,
+    "distance_upper": 0.3,
+    "jitter_strength": 0.1,
+    "theta_lower": -0.5235987755982988,
+    "theta_upper": 0.5235987755982988
+  },
+  "optimizer": {
+    "annealing_period": 30,
+    "mu": 0.98,
+    "n_iter": 6000,
+    "starting_temperature": 18.0,
+    "step_size": 0.005,
+    "stepsize_period": 50,
+    "switch_possibility": 0.5,
+    "temperature_decay": 0.95,
+    "w_dis": 100.0,
+    "w_joints": 1.0,
+    "w_pen": 100.0,
+    "w_spen": 10.0
+  },
+  "export": {
+    "fixed_joint_delta": 0.1,
+    "joint_limit_policy": "clip_to_bench_limits_and_record_delta",
+    "policy": "fixed_joint_delta_v1",
+    "stage_order": [
+      "pregrasp",
+      "grasp",
+      "squeeze"
+    ]
+  },
+  "scale_contract": {
+    "full_range": [
+      0.02,
+      0.3
+    ],
+    "official_range": [
+      0.06,
+      0.15
+    ],
+    "physical_definition": "Dimensionless isotropic multiplier applied to simplified.obj coordinates; resulting geometry is in meters."
+  },
+  "output": {
+    "max_output_gib": 2.0,
+    "overwrite": false
+  }
+}
