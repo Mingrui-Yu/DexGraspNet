@@ -136,7 +136,7 @@ class DGN2kVisualizerTest(unittest.TestCase):
             for offset, name in enumerate(ENERGY_NAMES)
         }
         raw = {
-            "schema_version": "dexgraspnet.dgn2k.raw.v2",
+            "schema_version": "dexgraspnet.dgn2k.raw.v3",
             "scene_id": self.scene_id,
             "scale": self.record.scale,
             "dex_joint_names": list(DEX_SHADOW_JOINT_NAMES),
@@ -152,8 +152,8 @@ class DGN2kVisualizerTest(unittest.TestCase):
             "table_contract": {
                 "enabled": True,
                 "geometry": "infinite_plane",
-                "clearance_margin": 0.005,
-                "optimization_hard_clearance": 0.002,
+                "synthesis_policy": "upstream_table_v1",
+                "diagnostics_policy": "full_hand_proxy_record_only",
                 "hard_clearance": 0.0,
                 "export_penetration_policy": "record_only",
                 "palm_proxy": {
@@ -164,26 +164,32 @@ class DGN2kVisualizerTest(unittest.TestCase):
             },
             "table_plane_world": self.record.table_plane_world.astype(np.float32),
             "table_plane_object": self.record.table_plane_object.astype(np.float32),
-            "optimizer_min_table_clearance": np.array([0.02, 0.03], dtype=np.float32),
-            "optimizer_exact_min_table_clearance": np.array([0.018, 0.028], dtype=np.float32),
-            "trajectory_min_table_clearance": np.array([0.01, 0.02], dtype=np.float32),
-            "stage_min_table_clearance": np.array(
+            "optimizer_synthesis_min_table_clearance": np.array(
+                [0.02, 0.03], dtype=np.float32
+            ),
+            "optimizer_diagnostic_min_table_clearance": np.array(
+                [0.018, 0.028], dtype=np.float32
+            ),
+            "trajectory_diagnostic_min_table_clearance": np.array(
+                [0.01, 0.02], dtype=np.float32
+            ),
+            "stage_diagnostic_min_table_clearance": np.array(
                 [[0.01, 0.012, 0.015], [0.02, 0.022, 0.025]], dtype=np.float32
             ),
-            "trajectory_table_clearance": np.array(
+            "trajectory_diagnostic_table_clearance": np.array(
                 [[0.01, 0.012, 0.015], [0.02, 0.022, 0.025]], dtype=np.float32
             ),
-            "trajectory_has_table_penetration": np.array(
+            "trajectory_diagnostic_has_table_penetration": np.array(
                 [False, False], dtype=np.bool_
             ),
-            "trajectory_frame_has_table_penetration": np.zeros(
+            "trajectory_diagnostic_frame_has_table_penetration": np.zeros(
                 (2, 3), dtype=np.bool_
             ),
             "initializer": {
                 "attempts": np.array([1, 2], dtype=np.int32),
-                "lift_distance": np.array([0.01, 0.02], dtype=np.float32),
+                "lift_distance": np.zeros(2, dtype=np.float32),
                 "rejection_counts": {
-                    "anchor_below_plane": np.array([0, 1], dtype=np.int32)
+                    "angle_above_limit": np.array([0, 1], dtype=np.int32)
                 },
             },
             "export_contract": {
@@ -217,11 +223,8 @@ class DGN2kVisualizerTest(unittest.TestCase):
             "accepted_count_cumulative": np.array(
                 [[0, 0], [1, 0], [2, 1]], dtype=np.int64
             ),
-            "table_min_clearance": np.array(
+            "synthesis_min_table_clearance": np.array(
                 [[0.04, 0.05], [0.03, 0.04], [0.02, 0.03]], dtype=np.float32
-            ),
-            "table_rejected_count_cumulative": np.array(
-                [[0, 0], [1, 0], [1, 2]], dtype=np.int64
             ),
         }
         for offset, name in enumerate(ENERGY_NAMES):
@@ -278,7 +281,28 @@ class DGN2kVisualizerTest(unittest.TestCase):
         np.testing.assert_allclose(geometry.palm_pose_wxyz[:3], [1.2, 2.0, 3.0])
         self.assertEqual(geometry.diagnostics["accepted_count_cumulative"], 2)
         self.assertEqual(geometry.diagnostics["accepted_since_previous_checkpoint"], 1)
-        self.assertAlmostEqual(geometry.diagnostics["table_min_clearance"], 0.02)
+        self.assertAlmostEqual(
+            geometry.diagnostics["synthesis_min_table_clearance"], 0.02
+        )
+
+    def test_three_pose_diagnostics_are_explicitly_full_hand_record_only(self):
+        loaded = DGN2kOutputIndex(self.output_root, self.asset_root).load(self.scene_id)
+        geometry = prepare_three_pose_scene(
+            loaded, FakeHandBuilder(), 0, stage="grasp"
+        )
+        self.assertAlmostEqual(
+            geometry.diagnostics["stage_diagnostic_min_table_clearance"], 0.012
+        )
+        self.assertAlmostEqual(
+            geometry.diagnostics["trajectory_diagnostic_min_table_clearance"],
+            0.01,
+        )
+        self.assertFalse(
+            geometry.diagnostics[
+                "trajectory_diagnostic_has_table_penetration"
+            ]
+        )
+        self.assertEqual(geometry.diagnostics["initializer_attempts"], 1)
 
     def test_trace_unavailable_is_explicit_and_three_pose_still_loads(self):
         trace_path = self.output_root / "trace" / (self.scene_id + ".npz")
@@ -300,6 +324,12 @@ class DGN2kVisualizerTest(unittest.TestCase):
         invalid_finite["energy"][1, 0] = np.inf
         with self.assertRaisesRegex(TraceValidationError, "non-finite"):
             validate_trace(invalid_finite, candidate_count=2, n_contact=4)
+        deprecated = dict(loaded.trace)
+        deprecated["table_rejected_count_cumulative"] = np.zeros(
+            (3, 2), dtype=np.int64
+        )
+        with self.assertRaisesRegex(TraceValidationError, "deprecated"):
+            validate_trace(deprecated, candidate_count=2, n_contact=4)
 
     def test_missing_raw_artifact_reports_clear_error(self):
         raw_path = self.output_root / "raw" / (self.scene_id + ".npy")
