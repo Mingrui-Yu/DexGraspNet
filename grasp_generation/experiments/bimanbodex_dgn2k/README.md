@@ -3,7 +3,7 @@
 This experiment adapts DexGraspNet synthesis to the exact target object's `mesh/simplified.obj`,
 scene scale, world pose, and tabletop plane from a BimanBODex DGN2k scene config. Table-aware mode
 adds bounded initialization, a differentiable collision term, annealing rollback, and an exported
-trajectory hard gate. The original free-space initializer remains available by setting
+trajectory penetration diagnostic. The original free-space initializer remains available by setting
 `table.enabled` to `false`.
 
 ## Contracts
@@ -48,9 +48,10 @@ accepted-state traces are recorded.
 
 After export clipping and spatial pregrasp construction, every configured interpolation frame from
 pregrasp to grasp to squeeze is rebuilt with the Dex collision hand and proxy in the world frame.
-Any frame below `hard_clearance` is a hard failure for the complete scene artifact; the failure
-manifest records candidate and frame indices. Valid raw v2 outputs retain sampled/exact optimizer
-clearance, all trajectory clearances, stage minima, and initializer diagnostics.
+Frames below `hard_clearance` are recorded as penetration diagnostics and never reject a candidate
+or scene when `export_penetration_policy=record_only`. Raw v2 outputs retain sampled/exact optimizer
+clearance, all trajectory clearances, candidate/per-frame penetration flags, stage minima, and
+initializer diagnostics. The run manifest aggregates penetrating scene, candidate, and frame counts.
 
 ## Read-only preflight
 
@@ -85,11 +86,12 @@ failure_manifest.json
 ```
 
 The manifests record the DexGraspNet commit/dirty state, config, group seeds, timing, input hashes,
-failures, candidate accounting, table/initializer summary statistics, and output bytes. Bench
+failures, candidate accounting, table/initializer and export-penetration summary statistics, and output bytes. Bench
 validation is explicitly `deferred` in this DexGraspNet-only phase. Before a scene set is written,
 the runner checks
 the raw and Bench-compatible arrays for their exact shape, floating-point dtype, finite values, and
-pose/joint mapping consistency. If any candidate in a scene is invalid, that scene writes neither
+pose/joint mapping consistency. Recorded table penetration does not make a candidate invalid. If a
+candidate is structurally invalid for another reason, that scene writes neither
 `graspdata` nor `raw`; `failure_manifest.json` records the stage, the affected candidate indices, and
 the full scene candidate count so failed outputs remain in the formal denominator. Valid scenes in
 the same optimizer group remain usable. The checked-in 2 GiB output budget is enforced during the

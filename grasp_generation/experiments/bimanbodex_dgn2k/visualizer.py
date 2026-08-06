@@ -426,6 +426,9 @@ def prepare_three_pose_scene(
                 "trajectory_min_table_clearance": float(
                     loaded.raw["trajectory_min_table_clearance"][candidate_index]
                 ),
+                "trajectory_has_table_penetration": bool(
+                    loaded.raw["trajectory_has_table_penetration"][candidate_index]
+                ),
                 "initializer_attempts": int(
                     loaded.raw["initializer"]["attempts"][candidate_index]
                 ),
@@ -640,6 +643,9 @@ class DGN2kViserApp:
                         "- Stage / trajectory table clearance: `{:.7g}` / `{:.7g}` m".format(
                             values["stage_min_table_clearance"],
                             values["trajectory_min_table_clearance"],
+                        ),
+                        "- Trajectory table penetration: `{}`".format(
+                            "yes" if values["trajectory_has_table_penetration"] else "no"
                         ),
                         "- Initializer attempts / lift: `{}` / `{:.7g}` m".format(
                             values["initializer_attempts"],

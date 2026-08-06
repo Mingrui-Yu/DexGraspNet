@@ -250,6 +250,21 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
             raise SceneOutputValidationError("raw.{} must use float32".format(name))
         validated_arrays[name] = array
 
+    boolean_contracts = {
+        "trajectory_has_table_penetration": (candidate_count,),
+        "trajectory_frame_has_table_penetration": (
+            candidate_count, trajectory_frame_count
+        ),
+    }
+    validated_booleans = {}
+    for name, shape in boolean_contracts.items():
+        array = np.asarray(raw.get(name))
+        if array.shape != shape or array.dtype != np.bool_:
+            raise SceneOutputValidationError(
+                "raw.{} must use bool with shape {}".format(name, shape)
+            )
+        validated_booleans[name] = array
+
     initializer = raw.get("initializer")
     if not isinstance(initializer, dict):
         raise SceneOutputValidationError("raw initializer must be a dictionary")
@@ -370,15 +385,11 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
             np.asarray(record.table_plane_object, dtype=np.float32),
             candidate_axis=0,
         )
-        hard_clearance = float(table_contract["hard_clearance"])
-        invalid = np.flatnonzero(
-            validated_arrays["trajectory_min_table_clearance"] < hard_clearance
-        )
-        if invalid.size:
+        if table_contract.get("export_penetration_policy") != "record_only":
             raise SceneOutputValidationError(
-                "raw trajectory clearance violates the hard gate",
-                invalid_candidate_indices=invalid,
+                "raw table export penetration policy must be record_only"
             )
+        penetration_threshold = float(table_contract["hard_clearance"])
         _require_allclose(
             "raw trajectory minima versus per-frame clearance",
             validated_arrays["trajectory_min_table_clearance"],
@@ -389,6 +400,30 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
             "raw stage clearance versus per-frame clearance",
             validated_arrays["stage_min_table_clearance"],
             validated_arrays["trajectory_table_clearance"][:, list(stage_indices)],
+        )
+        expected_frame_penetration = (
+            validated_arrays["trajectory_table_clearance"] < penetration_threshold
+        )
+        if not np.array_equal(
+            validated_booleans["trajectory_frame_has_table_penetration"],
+            expected_frame_penetration,
+        ):
+            raise SceneOutputValidationError(
+                "raw per-frame table penetration flags do not match clearances"
+            )
+        if not np.array_equal(
+            validated_booleans["trajectory_has_table_penetration"],
+            expected_frame_penetration.any(axis=1),
+        ):
+            raise SceneOutputValidationError(
+                "raw trajectory table penetration flags do not match per-frame flags"
+            )
+    elif (
+        np.any(validated_booleans["trajectory_has_table_penetration"])
+        or np.any(validated_booleans["trajectory_frame_has_table_penetration"])
+    ):
+        raise SceneOutputValidationError(
+            "table-disabled raw output cannot report table penetration"
         )
 
 
@@ -524,10 +559,6 @@ def _validate_run_config(config):
             raise ValueError(
                 "initialization.minimum_clearance must cover the optimization hard clearance"
             )
-        if table_config["optimization_hard_clearance"] < table_config["hard_clearance"]:
-            raise ValueError(
-                "optimization hard clearance must cover the export hard clearance"
-            )
     _trace_config(config)
     return candidates_per_scene, max_total_batch_size, float(max_output_gib)
 
@@ -557,6 +588,8 @@ def _table_config(config):
         return {"enabled": False}
     if table.get("geometry") != "infinite_plane":
         raise ValueError("table.geometry must be infinite_plane")
+    if table.get("export_penetration_policy") != "record_only":
+        raise ValueError("table.export_penetration_policy must be record_only")
     surface_samples = table.get("surface_samples")
     minimum_samples = table.get("min_surface_points_per_link")
     if not isinstance(surface_samples, int) or isinstance(surface_samples, bool) or surface_samples < 1:
@@ -590,6 +623,7 @@ def _table_config(config):
         "hard_clearance": _finite_number(
             table.get("hard_clearance"), "table.hard_clearance"
         ),
+        "export_penetration_policy": "record_only",
         "palm_proxy": {
             "type": "box",
             "center": center.tolist(),
@@ -774,10 +808,10 @@ def _trajectory_table_clearance(
     candidates,
     table_plane_world,
     frames_per_segment,
-    hard_clearance,
+    penetration_threshold,
     torch,
 ):
-    """Evaluate every exported interpolation frame against the hard plane."""
+    """Evaluate and record table penetration for every exported frame."""
     trajectories = []
     stage_indices = None
     for candidate in candidates:
@@ -814,28 +848,15 @@ def _trajectory_table_clearance(
     clearances = clearances.detach().cpu().numpy().reshape(candidate_count, frame_count)
     trajectory_min = clearances.min(axis=1)
     stage_min = clearances[:, list(stage_indices)]
-    invalid = np.flatnonzero(trajectory_min < float(hard_clearance))
-    if invalid.size:
-        violating_frames = {
-            str(int(index)): np.flatnonzero(
-                clearances[index] < float(hard_clearance)
-            ).astype(int).tolist()
-            for index in invalid
-        }
-        raise SceneOutputValidationError(
-            "exported hand trajectory violates the table hard-clearance gate for "
-            "candidate indices {}".format(invalid.astype(int).tolist()),
-            invalid_candidate_indices=invalid,
-            diagnostics={
-                "hard_clearance": float(hard_clearance),
-                "trajectory_min_clearance": {
-                    str(int(index)): float(trajectory_min[index]) for index in invalid
-                },
-                "violating_frame_indices": violating_frames,
-                "trajectory_frame_count": int(frame_count),
-            },
-        )
-    return trajectory_min, stage_min, clearances
+    frame_has_penetration = clearances < float(penetration_threshold)
+    trajectory_has_penetration = frame_has_penetration.any(axis=1)
+    return (
+        trajectory_min,
+        stage_min,
+        clearances,
+        trajectory_has_penetration,
+        frame_has_penetration,
+    )
 
 
 def synthesize_group(scene_records, config, device, group_seed, generation_root):
@@ -1080,6 +1101,8 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
                     trajectory_min_clearance,
                     stage_min_clearance,
                     trajectory_clearance,
+                    trajectory_has_table_penetration,
+                    trajectory_frame_has_table_penetration,
                 ) = _trajectory_table_clearance(
                     hand_model,
                     candidates,
@@ -1094,6 +1117,12 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
                 stage_min_clearance = np.zeros((batch_size, 3), dtype=np.float32)
                 trajectory_clearance = np.zeros(
                     (batch_size, frame_count), dtype=np.float32
+                )
+                trajectory_has_table_penetration = np.zeros(
+                    batch_size, dtype=np.bool_
+                )
+                trajectory_frame_has_table_penetration = np.zeros(
+                    (batch_size, frame_count), dtype=np.bool_
                 )
             raw = {
                 "schema_version": "dexgraspnet.dgn2k.raw.v2",
@@ -1126,6 +1155,9 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
                         "optimization_hard_clearance", -1.0
                     ),
                     "hard_clearance": table_config.get("hard_clearance", -1.0),
+                    "export_penetration_policy": table_config.get(
+                        "export_penetration_policy", "disabled"
+                    ),
                     "palm_proxy": table_config.get("palm_proxy"),
                 },
                 "table_plane_world": np.asarray(
@@ -1154,6 +1186,12 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
                 ),
                 "trajectory_table_clearance": np.asarray(
                     trajectory_clearance, dtype=np.float32
+                ),
+                "trajectory_has_table_penetration": np.asarray(
+                    trajectory_has_table_penetration, dtype=np.bool_
+                ),
+                "trajectory_frame_has_table_penetration": np.asarray(
+                    trajectory_frame_has_table_penetration, dtype=np.bool_
                 ),
                 "initializer": {
                     "attempts": initialization_attempts[start:end].astype(np.int32),
@@ -1262,6 +1300,10 @@ def run_generation(indexed_scene_records, config, output_root, device, allow_dir
             "min_optimizer_sampled_clearance_m": None,
             "min_optimizer_exact_clearance_m": None,
             "min_export_trajectory_clearance_m": None,
+            "export_penetrating_scene_count": 0,
+            "export_penetrating_candidate_count": 0,
+            "export_penetrating_frame_count": 0,
+            "export_checked_frame_count": 0,
             "initializer_retry_count": 0,
             "initializer_lifted_candidate_count": 0,
             "max_initializer_lift_m": 0.0,
@@ -1417,6 +1459,24 @@ def run_generation(indexed_scene_records, config, output_root, device, allow_dir
                         table_statistics[field] = (
                             current if previous is None else min(previous, current)
                         )
+                if raw["table_contract"]["enabled"]:
+                    trajectory_penetration = np.asarray(
+                        raw["trajectory_has_table_penetration"]
+                    )
+                    frame_penetration = np.asarray(
+                        raw["trajectory_frame_has_table_penetration"]
+                    )
+                    table_statistics["export_penetrating_candidate_count"] += int(
+                        np.count_nonzero(trajectory_penetration)
+                    )
+                    table_statistics["export_penetrating_frame_count"] += int(
+                        np.count_nonzero(frame_penetration)
+                    )
+                    table_statistics["export_checked_frame_count"] += int(
+                        frame_penetration.size
+                    )
+                    if np.any(trajectory_penetration):
+                        table_statistics["export_penetrating_scene_count"] += 1
                 initializer = raw["initializer"]
                 attempts = np.asarray(initializer["attempts"])
                 lifts = np.asarray(initializer["lift_distance"])

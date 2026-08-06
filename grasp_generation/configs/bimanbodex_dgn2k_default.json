@@ -43,6 +43,7 @@
     "energy_smoothing": 0.002,
     "optimization_hard_clearance": 0.002,
     "hard_clearance": 0.0,
+    "export_penetration_policy": "record_only",
     "surface_samples": 2000,
     "min_surface_points_per_link": 8,
     "palm_proxy": {

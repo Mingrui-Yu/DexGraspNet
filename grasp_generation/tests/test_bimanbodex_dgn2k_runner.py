@@ -118,6 +118,7 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
                 "clearance_margin": 0.0,
                 "optimization_hard_clearance": -1.0,
                 "hard_clearance": -1.0,
+                "export_penetration_policy": "disabled",
                 "palm_proxy": None,
             },
             "table_plane_world": record.table_plane_world.astype(np.float32),
@@ -137,6 +138,12 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
             "trajectory_table_clearance": np.zeros(
                 (self.candidate_count, 5), dtype=np.float32
             ),
+            "trajectory_has_table_penetration": np.zeros(
+                self.candidate_count, dtype=np.bool_
+            ),
+            "trajectory_frame_has_table_penetration": np.zeros(
+                (self.candidate_count, 5), dtype=np.bool_
+            ),
             "initializer": {
                 "attempts": np.ones(self.candidate_count, dtype=np.int32),
                 "lift_distance": np.zeros(self.candidate_count, dtype=np.float32),
@@ -151,7 +158,7 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
         }
         return artifact, raw
 
-    def run_with_results(self, indexed_records, results, failures=()):
+    def run_with_results(self, indexed_records, results, failures=(), config=None):
         output_root = self.root / "run"
         repository = {
             "commit": "a" * 40,
@@ -165,7 +172,7 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
             runner, "synthesize_group", return_value=(results, list(failures))
         ):
             manifest = runner.run_generation(
-                indexed_records, self.config, output_root, "cuda:0"
+                indexed_records, config or self.config, output_root, "cuda:0"
             )
         return output_root, manifest
 
@@ -245,6 +252,39 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
         )
         self.assertEqual(failure_manifest["failure_count"], 1)
         self.assertEqual(failure_manifest["failed_candidate_count"], 2)
+
+    def test_run_generation_aggregates_recorded_table_penetration(self):
+        record = self.make_record(1)
+        artifact, raw = self.make_outputs(record)
+        raw["table_contract"].update(
+            {
+                "enabled": True,
+                "geometry": "infinite_plane",
+                "hard_clearance": 0.0,
+                "export_penetration_policy": "record_only",
+            }
+        )
+        raw["trajectory_table_clearance"][0, 2] = -0.01
+        raw["trajectory_min_table_clearance"][0] = -0.01
+        raw["stage_min_table_clearance"][0, 1] = -0.01
+        raw["trajectory_frame_has_table_penetration"][0, 2] = True
+        raw["trajectory_has_table_penetration"][0] = True
+        config_path = GENERATION_ROOT / "configs" / "bimanbodex_dgn2k_default.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["generation"]["candidates_per_scene"] = self.candidate_count
+        config["generation"]["max_total_batch_size"] = self.candidate_count
+        config["output"]["max_output_gib"] = 1.0
+
+        _, manifest = self.run_with_results(
+            [(0, record)], [(record, artifact, raw)], config=config
+        )
+
+        self.assertEqual(manifest["status"], "completed")
+        statistics = manifest["table_statistics"]
+        self.assertEqual(statistics["export_penetrating_scene_count"], 1)
+        self.assertEqual(statistics["export_penetrating_candidate_count"], 1)
+        self.assertEqual(statistics["export_penetrating_frame_count"], 1)
+        self.assertEqual(statistics["export_checked_frame_count"], 10)
 
     def test_run_generation_records_group_failure_for_every_requested_scene(self):
         records = [self.make_record(1), self.make_record(2)]
@@ -425,12 +465,46 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
         git_state.assert_not_called()
         self.assertFalse(output_root.exists())
 
-    def test_table_config_rejects_inverted_hard_clearance_contract(self):
+    def test_validate_scene_outputs_accepts_recorded_table_penetration(self):
+        record = self.make_record(1)
+        artifact, raw = self.make_outputs(record)
+        raw["table_contract"].update(
+            {
+                "enabled": True,
+                "geometry": "infinite_plane",
+                "hard_clearance": 0.0,
+                "export_penetration_policy": "record_only",
+            }
+        )
+        raw["trajectory_table_clearance"][0, 2] = -0.01
+        raw["trajectory_min_table_clearance"][0] = -0.01
+        raw["stage_min_table_clearance"][0, 1] = -0.01
+        raw["trajectory_frame_has_table_penetration"][0, 2] = True
+        raw["trajectory_has_table_penetration"][0] = True
+        runner.validate_scene_outputs(record, artifact, raw, self.candidate_count)
+
+    def test_validate_scene_outputs_rejects_inconsistent_penetration_flags(self):
+        record = self.make_record(1)
+        artifact, raw = self.make_outputs(record)
+        raw["table_contract"].update(
+            {
+                "enabled": True,
+                "geometry": "infinite_plane",
+                "hard_clearance": 0.0,
+                "export_penetration_policy": "record_only",
+            }
+        )
+        raw["trajectory_has_table_penetration"][0] = True
+        with self.assertRaisesRegex(
+            runner.SceneOutputValidationError, "penetration flags"
+        ):
+            runner.validate_scene_outputs(record, artifact, raw, self.candidate_count)
+
+    def test_table_config_requires_record_only_export_policy(self):
         config_path = GENERATION_ROOT / "configs" / "bimanbodex_dgn2k_default.json"
         config = json.loads(config_path.read_text(encoding="utf-8"))
-        config["table"]["optimization_hard_clearance"] = -0.001
-        config["table"]["hard_clearance"] = 0.0
-        with self.assertRaisesRegex(ValueError, "must cover the export"):
+        config["table"]["export_penetration_policy"] = "reject"
+        with self.assertRaisesRegex(ValueError, "must be record_only"):
             runner._validate_run_config(config)
 
 

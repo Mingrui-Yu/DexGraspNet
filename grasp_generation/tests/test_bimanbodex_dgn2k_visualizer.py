@@ -155,6 +155,7 @@ class DGN2kVisualizerTest(unittest.TestCase):
                 "clearance_margin": 0.005,
                 "optimization_hard_clearance": 0.002,
                 "hard_clearance": 0.0,
+                "export_penetration_policy": "record_only",
                 "palm_proxy": {
                     "type": "box",
                     "center": [0.0, 0.0, -0.07],
@@ -171,6 +172,12 @@ class DGN2kVisualizerTest(unittest.TestCase):
             ),
             "trajectory_table_clearance": np.array(
                 [[0.01, 0.012, 0.015], [0.02, 0.022, 0.025]], dtype=np.float32
+            ),
+            "trajectory_has_table_penetration": np.array(
+                [False, False], dtype=np.bool_
+            ),
+            "trajectory_frame_has_table_penetration": np.zeros(
+                (2, 3), dtype=np.bool_
             ),
             "initializer": {
                 "attempts": np.array([1, 2], dtype=np.int32),

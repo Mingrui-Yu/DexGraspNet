@@ -1,4 +1,4 @@
-"""CPU-only table energy, hard-gate, and rollback contract tests."""
+"""CPU-only table energy, trajectory diagnostics, and rollback tests."""
 
 from __future__ import absolute_import
 
@@ -88,36 +88,52 @@ class TabletopContractTest(unittest.TestCase):
         hard_min = hand.table_min_clearance(plane)
         self.assertAlmostEqual(float(hard_min[0]), -0.03, places=6)
 
-    def test_hard_gate_checks_interpolated_pregrasp_frames(self):
+    def test_trajectory_diagnostics_record_interpolated_pregrasp_frames(self):
         grasp = np.zeros(7 + len(BENCH_SHADOW_JOINT_NAMES), dtype=np.float64)
         grasp[2] = 0.05
         grasp[3] = 1.0
         bad = spatial_fixed_joint_delta_v2(grasp, pregrasp_distance=0.08)
-        with self.assertRaises(runner.SceneOutputValidationError) as context:
-            runner._trajectory_table_clearance(
-                _FakeTrajectoryHand(),
-                [bad],
-                np.array([0.0, 0.0, 1.0, 0.0]),
-                frames_per_segment=5,
-                hard_clearance=0.0,
-                torch=torch,
-            )
-        self.assertEqual(context.exception.invalid_candidate_indices, (0,))
-        self.assertIn("0", context.exception.diagnostics["violating_frame_indices"])
+        (
+            trajectory_min,
+            stage_min,
+            per_frame,
+            trajectory_has_penetration,
+            frame_has_penetration,
+        ) = runner._trajectory_table_clearance(
+            _FakeTrajectoryHand(),
+            [bad],
+            np.array([0.0, 0.0, 1.0, 0.0]),
+            frames_per_segment=5,
+            penetration_threshold=0.0,
+            torch=torch,
+        )
+        self.assertEqual(per_frame.shape, (1, 9))
+        self.assertEqual(stage_min.shape, (1, 3))
+        self.assertLess(float(trajectory_min[0]), 0.0)
+        self.assertTrue(bool(trajectory_has_penetration[0]))
+        self.assertTrue(bool(frame_has_penetration[0].any()))
 
         grasp[2] = 0.10
         good = spatial_fixed_joint_delta_v2(grasp, pregrasp_distance=0.08)
-        trajectory_min, stage_min, per_frame = runner._trajectory_table_clearance(
+        (
+            trajectory_min,
+            stage_min,
+            per_frame,
+            trajectory_has_penetration,
+            frame_has_penetration,
+        ) = runner._trajectory_table_clearance(
             _FakeTrajectoryHand(),
             [good],
             np.array([0.0, 0.0, 1.0, 0.0]),
             frames_per_segment=5,
-            hard_clearance=0.0,
+            penetration_threshold=0.0,
             torch=torch,
         )
         self.assertEqual(per_frame.shape, (1, 9))
         self.assertEqual(stage_min.shape, (1, 3))
         self.assertAlmostEqual(float(trajectory_min[0]), 0.02, places=6)
+        self.assertFalse(bool(trajectory_has_penetration[0]))
+        self.assertFalse(bool(frame_has_penetration[0].any()))
 
     def test_annealing_force_reject_restores_proposal(self):
         class FakeHand:
