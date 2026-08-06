@@ -1,0 +1,26 @@
+diff --git a/setup.py b/setup.py
+index dc222ed..c967f3c 100644
+--- a/setup.py
++++ b/setup.py
+@@ -29,7 +29,7 @@ else:
+     torch_ver = parse_version(torch.__version__)
+     if (torch_ver < parse_version(TORCH_MIN_VER) or
+         torch_ver > parse_version(TORCH_MAX_VER)):
+-        if IGNORE_TORCH_VER:
++        if os.getenv('IGNORE_TORCH_VER', '0') == '1':
+             warnings.warn(
+                 f'Kaolin is compatible with PyTorch >={TORCH_MIN_VER}, <={TORCH_MAX_VER}, '
+                 f'but found version {torch.__version__}. Continuing with the installed '
+diff --git a/torchsdf/csrc/utils.h b/torchsdf/csrc/utils.h
+index 88f8f31..fffc687 100644
+--- a/torchsdf/csrc/utils.h
++++ b/torchsdf/csrc/utils.h
+@@ -23,7 +23,7 @@
+   /* Code block avoids redefinition of cudaError_t error */ \
+   do { \
+     cudaError_t error = condition; \
+-    CHECK_EQ(error, cudaSuccess) << " " << cudaGetErrorString(error); \
++    TORCH_CHECK(error == cudaSuccess, " ", cudaGetErrorString(error)); \
+   } while (0)
+
+ #define PRIVATE_CASE_TYPE(ENUM_TYPE, TYPE, TYPE_NAME, ...) \

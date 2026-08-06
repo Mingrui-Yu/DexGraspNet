@@ -4,5 +4,12 @@ experiments
 graspdata
 dataset
 
+# Checked-in experiment adapters are source, not generated experiment output.
+!grasp_generation/experiments/
+!grasp_generation/experiments/**
+
 # Caches
 __pycache__
+
+# Locally installed third-party source (pinned by grasp_generation/README.md)
+thirdparty/TorchSDF/

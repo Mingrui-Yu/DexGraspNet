@@ -1,0 +1,31 @@
+name: dexgraspnet
+channels:
+  - pytorch3d
+  - pytorch
+  - nvidia
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.10.12
+  - pytorch=2.2.2
+  - pytorch-cuda=12.1
+  - pytorch3d=0.7.8
+  - numpy=1.23.5
+  - scipy=1.15.3
+  - iopath=0.1.10
+  - pyyaml=6.0.3
+  - pytest=8.3.5
+  - pip
+  - setuptools
+  - wheel
+  - pip:
+      # PyTorch 2.2.2 requires MKL before 2024.1 for iJIT symbols.
+      - mkl==2024.0.0
+      - intel-openmp==2024.2.1
+      - ninja==1.13.0
+      - plotly==6.9.0
+      - rtree==1.4.1
+      - transforms3d==0.4.2
+      # Upstream initialize_convex_hull uses remove_degenerate_faces(), removed in trimesh 4.
+      - trimesh==3.23.5
+      - tqdm==4.67.3
