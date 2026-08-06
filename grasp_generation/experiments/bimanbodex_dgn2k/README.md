@@ -2,8 +2,10 @@
 
 This experiment adapts DexGraspNet synthesis to the exact target object's `mesh/simplified.obj`,
 scene scale, world pose, and tabletop plane from a BimanBODex DGN2k scene config. Table-aware mode
-adds bounded initialization, a differentiable collision term, annealing rollback, and an exported
-trajectory penetration diagnostic. The original free-space initializer remains available by setting
+uses the initializer, table penetration energy, link exclusions, and annealing acceptance semantics
+from official DexGraspNet `table@2880336dd8a6d096bef7157b06d24746d53fa36d`. DGN2k scene and
+export contracts remain local to this adapter, and richer full-hand/proxy table checks are retained
+only as diagnostics. The original free-space initializer remains available by setting
 `table.enabled` to `false`.
 
 ## Contracts
@@ -33,25 +35,45 @@ trajectory penetration diagnostic. The original free-space initializer remains a
 
 ## Table-aware synthesis
 
-The checked-in `dexgraspnet.dgn2k.config.v2` uses an infinite plane for optimization and final Dex
-filtering. The finite 2 x 2 x 0.02 m box in the viewer is visualization-only. Hand collision uses
-deterministic per-link surface coverage plus a palm-fixed conservative box proxy spanning the wrist
-and short forearm region; it does not introduce a complete articulated forearm model or change the
-29-value stage schema.
+The checked-in `dexgraspnet.dgn2k.config.v3` separates two table policies. The finite
+2 x 2 x 0.02 m box in the viewer is visualization-only.
 
-Initialization samples the upstream inflated convex hull with full roll diversity, rejects anchors
-below the plane and unsafe upward approaches, checks the proxy and complete hand at grasp/pregrasp,
-and applies only a bounded normal-direction lift. It stops after `max_retries` and records per-reason
-counts, attempts, and lift distances. During optimization, `E_tpen` is a smooth-margin per-link
-penetration term. Proposals below `optimization_hard_clearance` are rejected and rolled back before
-accepted-state traces are recorded.
+`upstream_table_v1` controls synthesis. Initialization preserves the upstream inflated-convex-hull,
+distance, orientation, and joint-jitter proposal distribution. A proposal is accepted only when the
+angle between `normalize(hand_translation - plane_origin)` and the normalized free-half-space normal
+is strictly below `pi / 4`. No anchor, approach, proxy, full-hand, pregrasp-clearance, or lift check
+participates in acceptance. `max_retries` is only a fail-fast guard around the otherwise upstream
+unbounded retry loop; exhaustion fails explicitly and records unresolved candidates.
+
+During optimization, `E_tpen = relu(-cal_dis_plane(plane)).sum(-1)` uses zero margin and no
+smoothing, surface sampling, or palm/forearm proxy. `cal_dis_plane()` follows the official
+mesh/capsule calculation and excludes `forearm`, `wrist_child`, the four knuckle child links,
+`thbase_child`, and `thhub_child`. Annealing acceptance depends only on total energy, temperature,
+and the random acceptance sample; there is no table-clearance hard rejection.
+
+`full_hand_proxy_record_only` controls diagnostics. It checks the complete collision hand plus the
+palm-fixed wrist/short-forearm box proxy after optimization and across every interpolated exported
+frame. This diagnostic geometry is intentionally broader than synthesis geometry and does not feed
+initializer acceptance, `E_tpen`, annealing acceptance, or candidate filtering.
 
 After export clipping and spatial pregrasp construction, every configured interpolation frame from
 pregrasp to grasp to squeeze is rebuilt with the Dex collision hand and proxy in the world frame.
 Frames below `hard_clearance` are recorded as penetration diagnostics and never reject a candidate
-or scene when `export_penetration_policy=record_only`. Raw v2 outputs retain sampled/exact optimizer
-clearance, all trajectory clearances, candidate/per-frame penetration flags, stage minima, and
-initializer diagnostics. The run manifest aggregates penetrating scene, candidate, and frame counts.
+or scene when `export_penetration_policy=record_only`. Raw v3 outputs retain synthesis and diagnostic
+optimizer clearances, all diagnostic trajectory clearances, candidate/per-frame penetration flags,
+stage minima, and initializer diagnostics. The run manifest aggregates penetrating scene, candidate,
+and frame counts.
+
+Raw v3 names the two geometries explicitly:
+
+- `optimizer_synthesis_min_table_clearance` records the minimum official synthesis-link distance.
+- `optimizer_diagnostic_min_table_clearance` records complete-hand/proxy clearance at the final
+  optimizer pose.
+- `stage_diagnostic_*` and `trajectory_diagnostic_*` record complete-hand/proxy export diagnostics.
+
+Because synthesis no longer applies the previous conservative initializer, margin, proxy energy, or
+hard-clearance rejection, full-hand diagnostic penetration counts may increase. That is an expected
+behavioral consequence of matching the official synthesis baseline, not an export filter failure.
 
 ## Read-only preflight
 
@@ -104,7 +126,7 @@ scene produced a valid artifact and `completed_with_failures` when valid and fai
 ## Accepted optimization trace
 
 The optional `trace` config records post-accept optimizer checkpoints into
-`trace/<scene_id>.npz` using schema `dexgraspnet.dgn2k.trace.v2`. It is disabled by default and does
+`trace/<scene_id>.npz` using schema `dexgraspnet.dgn2k.trace.v3`. It is disabled by default and does
 not change `graspdata` or `raw`:
 
 ```json
@@ -120,8 +142,8 @@ they are not cadence multiples. `accepted_count_cumulative` is per candidate; in
 shown by the viewer is the difference between adjacent saved checkpoints.
 
 For `N` candidates and `C` contact points, the uncompressed array estimate is approximately
-`K * (N * (31*4 + 8*4 + (C+2)*8) + 16)` bytes for `K` checkpoints. The additional fields are
-`E_tpen`, sampled table clearance, and cumulative table hard-rejection count. Every-step trace is
+`K * (N * (31*4 + 8*4 + (C+1)*8) + 16)` bytes for `K` checkpoints. The additional fields include
+`E_tpen` and `synthesis_min_table_clearance`; there is no hard-rejection counter. Every-step trace is
 restricted to one scene; a formal multi-scene run must use a coarser cadence and remains subject to
 `max_output_gib`.
 
@@ -155,8 +177,9 @@ object, and palm axes can be toggled independently. Red active-contact markers a
 contact candidates, not physical contact forces.
 
 The viewer uses the existing DexGraspNet Shadow MJCF and meshes on CPU and displays the collision
-plane as a finite 2 x 2 x 0.02 m box. Diagnostics include `E_tpen`, sampled/stage/trajectory
-clearance, initializer attempts/lift, and cumulative hard rejections. It does not claim Bench
+plane as a finite 2 x 2 x 0.02 m box. Trace mode labels the official synthesis-link clearance;
+three-pose mode labels full-hand/proxy stage and trajectory diagnostics plus angle-only initializer
+attempts. It does not claim Bench
 success, simulator state, force arrows, or reconstructed three-pose data. Asset paths, host, port,
 and output roots are supplied by CLI or `BIMANBODEX_DGN2K_ASSET_ROOT`; no machine-specific path is
 embedded in the implementation.
