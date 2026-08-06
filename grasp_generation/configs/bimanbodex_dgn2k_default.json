@@ -29,6 +29,10 @@
     "w_pen": 100.0,
     "w_spen": 10.0
   },
+  "trace": {
+    "enabled": false,
+    "cadence": 100
+  },
   "export": {
     "fixed_joint_delta": 0.1,
     "joint_limit_policy": "clip_to_bench_limits_and_record_delta",

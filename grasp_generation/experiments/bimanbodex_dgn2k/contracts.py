@@ -364,6 +364,26 @@ def dex_to_bench_joints(dex_joint_values, return_clip_delta=False):
     return result
 
 
+def bench_to_dex_joints(bench_joint_values):
+    """Map exported Bench Shadow values back to DexGraspNet joint order.
+
+    Export clipping is intentionally not inverted. The returned values reproduce
+    the exact joint configuration stored in the Bench-compatible artifact.
+    """
+    bench_joint_values = np.asarray(bench_joint_values, dtype=np.float64)
+    if bench_joint_values.shape != (len(BENCH_SHADOW_JOINT_NAMES),):
+        raise ValueError("Bench joint vector must have shape (22,)")
+    if not np.all(np.isfinite(bench_joint_values)):
+        raise ValueError("Bench joint vector must contain only finite values")
+    bench_by_name = dict(zip(BENCH_SHADOW_JOINT_NAMES, bench_joint_values))
+    dex_by_name = {}
+    for bench_name, (dex_name, multiplier) in BENCH_FROM_DEX.items():
+        dex_by_name[dex_name] = multiplier * bench_by_name[bench_name]
+    return np.asarray(
+        [dex_by_name[name] for name in DEX_SHADOW_JOINT_NAMES], dtype=np.float64
+    )
+
+
 def fixed_joint_delta_v1(grasp_qpos, delta=0.1):
     """Create pregrasp/grasp/squeeze poses using the fixed joint delta policy."""
     grasp_qpos = np.asarray(grasp_qpos, dtype=np.float64)

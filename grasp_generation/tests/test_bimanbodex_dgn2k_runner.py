@@ -24,6 +24,11 @@ from experiments.bimanbodex_dgn2k.contracts import (  # noqa: E402
     make_bimanbodex_artifact,
 )
 from experiments.bimanbodex_dgn2k import runner  # noqa: E402
+from experiments.bimanbodex_dgn2k.trace import (  # noqa: E402
+    OptimizationTraceRecorder,
+    TRACE_SCHEMA_VERSION,
+    validate_trace,
+)
 
 
 class BimanBODexDGN2kRunnerTest(unittest.TestCase):
@@ -241,6 +246,116 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
                 runner._write_scene_outputs(grasp_path, raw_path, artifact, raw)
         self.assertFalse(grasp_path.exists())
         self.assertFalse(raw_path.exists())
+
+    def test_scene_trace_write_removes_all_partial_outputs_on_error(self):
+        record = self.make_record(1)
+        artifact, raw = self.make_outputs(record)
+        grasp_path, raw_path = runner._artifact_paths(self.root / "run", record.scene_id)
+        trace_path = runner._trace_path(self.root / "run", record.scene_id)
+        trace = {"schema_version": np.asarray(TRACE_SCHEMA_VERSION)}
+
+        def failing_trace_write(path, value):
+            del value
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"partial")
+            raise OSError("simulated trace write failure")
+
+        with mock.patch.object(runner, "_atomic_npz", side_effect=failing_trace_write):
+            with self.assertRaisesRegex(OSError, "simulated trace write failure"):
+                runner._write_scene_outputs(
+                    grasp_path,
+                    raw_path,
+                    artifact,
+                    raw,
+                    trace_path=trace_path,
+                    trace=trace,
+                )
+        self.assertFalse(grasp_path.exists())
+        self.assertFalse(raw_path.exists())
+        self.assertFalse(trace_path.exists())
+
+    def test_trace_recorder_captures_post_accept_rollback_state(self):
+        import torch
+
+        class FakeHandModel:
+            def __init__(self):
+                pose = torch.zeros((2, 31), dtype=torch.float32)
+                pose[:, 3] = 1.0
+                pose[:, 7] = 1.0
+                self.hand_pose = pose.requires_grad_(True)
+                self.contact_point_indices = torch.zeros((2, 4), dtype=torch.long)
+
+        class FakeOptimizer:
+            def __init__(self, hand_model):
+                self.hand_model = hand_model
+                self.starting_temperature = torch.tensor(3.0)
+                self.step_size = torch.tensor(0.25)
+                self.old_pose = None
+                self.old_contacts = None
+
+            def try_step(self):
+                self.old_pose = self.hand_model.hand_pose.detach().clone()
+                self.old_contacts = self.hand_model.contact_point_indices.clone()
+                proposal = self.old_pose.clone()
+                proposal[:, 0] += 1.0
+                self.hand_model.hand_pose = proposal.requires_grad_(True)
+                self.hand_model.contact_point_indices = self.old_contacts + 1
+                return self.step_size
+
+            def zero_grad(self):
+                if self.hand_model.hand_pose.grad is not None:
+                    self.hand_model.hand_pose.grad.zero_()
+
+            def accept_step(self, energy, new_energy):
+                del energy, new_energy
+                accept = torch.tensor([True, False])
+                reject = ~accept
+                self.hand_model.hand_pose[reject] = self.old_pose[reject]
+                self.hand_model.contact_point_indices[reject] = self.old_contacts[reject]
+                return accept, torch.tensor(2.0)
+
+        def fake_energy(hand_model, object_model, verbose=True, **weights):
+            del object_model, verbose, weights
+            total = hand_model.hand_pose[:, 0].square()
+            return (total,) + tuple(total * float(index) for index in range(1, 6))
+
+        hand_model = FakeHandModel()
+        optimizer = FakeOptimizer(hand_model)
+        energies, trace = runner._optimize_hand_model(
+            hand_model,
+            object(),
+            optimizer,
+            fake_energy,
+            {},
+            1,
+            {"enabled": True, "cadence": 1},
+            torch,
+        )
+        validate_trace(trace, candidate_count=2, n_contact=4, expected_n_iter=1)
+        np.testing.assert_array_equal(trace["steps"], [0, 1])
+        np.testing.assert_allclose(trace["hand_pose_object_rot6d"][-1, :, 0], [1.0, 0.0])
+        np.testing.assert_array_equal(
+            trace["contact_point_indices"][-1, :, 0], [1, 0]
+        )
+        np.testing.assert_array_equal(
+            trace["accepted_count_cumulative"][-1], [1, 0]
+        )
+        np.testing.assert_allclose(energies[0].detach().cpu().numpy(), [1.0, 0.0])
+
+    def test_trace_config_rejects_every_step_for_multiple_scenes(self):
+        config = copy.deepcopy(self.config)
+        config["optimizer"] = {"n_iter": 2}
+        config["generation"]["n_contact"] = 4
+        config["trace"] = {"enabled": True, "cadence": 1}
+        output_root = self.root / "trace_run"
+        with self.assertRaisesRegex(ValueError, "single scene"):
+            runner.run_generation(
+                [(0, self.make_record(1)), (1, self.make_record(2))],
+                config,
+                output_root,
+                "cuda:0",
+            )
+        self.assertFalse(output_root.exists())
 
     def test_run_generation_rejects_existing_output_root_before_runtime_checks(self):
         output_root = self.root / "existing"

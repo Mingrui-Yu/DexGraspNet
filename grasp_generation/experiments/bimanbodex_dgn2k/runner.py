@@ -23,9 +23,16 @@ from .contracts import (
     make_bimanbodex_artifact,
 )
 from .object_model import DGN2kSceneObjectModel
+from .trace import (
+    OptimizationTraceRecorder,
+    TRACE_ENERGY_NAMES,
+    estimate_trace_bytes,
+    slice_trace,
+    validate_trace,
+)
 
 
-ENERGY_NAMES = ("energy", "E_fc", "E_dis", "E_pen", "E_spen", "E_joints")
+ENERGY_NAMES = TRACE_ENERGY_NAMES
 
 
 class SceneOutputValidationError(ValueError):
@@ -88,11 +95,28 @@ def _atomic_numpy(path, value):
             temporary.unlink()
 
 
+def _atomic_npz(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        with temporary.open("wb") as stream:
+            np.savez_compressed(stream, **value)
+        os.replace(str(temporary), str(path))
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
 def _artifact_paths(output_root, scene_id):
     relative = Path(scene_id)
     grasp_path = output_root / "graspdata" / relative.parent / (relative.name + "_grasp.npy")
     raw_path = output_root / "raw" / relative.with_suffix(".npy")
     return grasp_path, raw_path
+
+
+def _trace_path(output_root, scene_id):
+    return output_root / "trace" / Path(scene_id).with_suffix(".npz")
 
 
 def _output_size(output_root):
@@ -272,19 +296,25 @@ def _append_failure(manifest, failure):
     manifest["failed_candidate_count"] += failure["candidate_count"]
 
 
-def _remove_scene_outputs(grasp_path, raw_path):
-    for path in (grasp_path, raw_path):
-        if path.exists():
+def _remove_scene_outputs(grasp_path, raw_path, trace_path=None):
+    for path in (grasp_path, raw_path, trace_path):
+        if path is not None and path.exists():
             path.unlink()
 
 
-def _write_scene_outputs(grasp_path, raw_path, artifact, raw):
-    """Write a scene pair and remove partial files if either write fails."""
+def _write_scene_outputs(
+    grasp_path, raw_path, artifact, raw, trace_path=None, trace=None
+):
+    """Write a scene output set and remove partial files on failure."""
     try:
         _atomic_numpy(raw_path, raw)
         _atomic_numpy(grasp_path, artifact)
+        if trace is not None:
+            if trace_path is None:
+                raise ValueError("trace_path is required when trace data is present")
+            _atomic_npz(trace_path, trace)
     except Exception:
-        _remove_scene_outputs(grasp_path, raw_path)
+        _remove_scene_outputs(grasp_path, raw_path, trace_path)
         raise
 
 
@@ -317,7 +347,21 @@ def _validate_run_config(config):
         raise ValueError("max_output_gib must be a positive finite number")
     if not np.isfinite(max_output_gib) or max_output_gib <= 0.0:
         raise ValueError("max_output_gib must be a positive finite number")
+    _trace_config(config)
     return candidates_per_scene, max_total_batch_size, float(max_output_gib)
+
+
+def _trace_config(config):
+    trace = config.get("trace", {"enabled": False, "cadence": 100})
+    if not isinstance(trace, dict):
+        raise ValueError("trace config must be a dictionary")
+    enabled = trace.get("enabled", False)
+    cadence = trace.get("cadence", 100)
+    if not isinstance(enabled, bool):
+        raise ValueError("trace.enabled must be a boolean")
+    if not isinstance(cadence, int) or isinstance(cadence, bool) or cadence < 1:
+        raise ValueError("trace.cadence must be a positive integer")
+    return {"enabled": enabled, "cadence": cadence}
 
 
 def _load_runtime_dependencies():
@@ -370,6 +414,63 @@ def validate_runtime_dependencies(device):
         "transforms3d": getattr(transforms3d, "__version__", None),
         "trimesh": getattr(trimesh, "__version__", None),
     }
+
+
+def _optimize_hand_model(
+    hand_model,
+    object_model,
+    optimizer,
+    cal_energy,
+    weights,
+    n_iter,
+    trace_config,
+    torch,
+):
+    """Run annealing and optionally capture post-accept checkpoints."""
+    energy_values = list(cal_energy(hand_model, object_model, verbose=True, **weights))
+    energy_values[0].sum().backward(retain_graph=True)
+    recorder = None
+    accepted_count = None
+    if trace_config["enabled"]:
+        recorder = OptimizationTraceRecorder(n_iter, trace_config["cadence"])
+        accepted_count = torch.zeros(
+            hand_model.hand_pose.shape[0],
+            dtype=torch.long,
+            device=hand_model.hand_pose.device,
+        )
+        recorder.record(
+            0,
+            hand_model.hand_pose,
+            hand_model.contact_point_indices,
+            energy_values,
+            optimizer.starting_temperature,
+            optimizer.step_size,
+            accepted_count,
+        )
+
+    for step in range(1, n_iter + 1):
+        current_step_size = optimizer.try_step()
+        optimizer.zero_grad()
+        new_values = list(cal_energy(hand_model, object_model, verbose=True, **weights))
+        new_values[0].sum().backward(retain_graph=True)
+        with torch.no_grad():
+            accept, temperature = optimizer.accept_step(
+                energy_values[0], new_values[0]
+            )
+            for current, new in zip(energy_values, new_values):
+                current[accept] = new[accept]
+            if recorder is not None:
+                accepted_count += accept.to(dtype=torch.long)
+                recorder.record(
+                    step,
+                    hand_model.hand_pose,
+                    hand_model.contact_point_indices,
+                    energy_values,
+                    temperature,
+                    current_step_size,
+                    accepted_count,
+                )
+    return energy_values, recorder.finalize() if recorder is not None else None
 
 
 def synthesize_group(scene_records, config, device, group_seed, generation_root):
@@ -435,17 +536,17 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
         "w_spen": optimizer_config["w_spen"],
         "w_joints": optimizer_config["w_joints"],
     }
-    energy_values = list(cal_energy(hand_model, object_model, verbose=True, **weights))
-    energy_values[0].sum().backward(retain_graph=True)
-    for _ in range(1, optimizer_config["n_iter"] + 1):
-        optimizer.try_step()
-        optimizer.zero_grad()
-        new_values = list(cal_energy(hand_model, object_model, verbose=True, **weights))
-        new_values[0].sum().backward(retain_graph=True)
-        with torch.no_grad():
-            accept, _ = optimizer.accept_step(energy_values[0], new_values[0])
-            for current, new in zip(energy_values, new_values):
-                current[accept] = new[accept]
+    trace_config = _trace_config(config)
+    energy_values, group_trace = _optimize_hand_model(
+        hand_model,
+        object_model,
+        optimizer,
+        cal_energy,
+        weights,
+        optimizer_config["n_iter"],
+        trace_config,
+        torch,
+    )
 
     final_pose = hand_model.hand_pose.detach()
     final_rotation = rotation_from_6d(final_pose[:, 3:9]).detach().cpu().numpy()
@@ -542,7 +643,17 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
             }
             artifact = make_bimanbodex_artifact(candidates, record.stored_scene_path)
             validate_scene_outputs(record, artifact, raw, batch_size)
-            results.append((record, artifact, raw))
+            trace = None
+            if group_trace is not None:
+                trace = slice_trace(group_trace, start, end)
+                validate_trace(
+                    trace,
+                    candidate_count=batch_size,
+                    n_contact=generation["n_contact"],
+                    expected_n_iter=optimizer_config["n_iter"],
+                    raw=raw,
+                )
+            results.append((record, artifact, raw, trace))
         except Exception as error:
             failures.append(_scene_failure(record, "export", error, batch_size))
     return results, failures
@@ -562,6 +673,25 @@ def run_generation(indexed_scene_records, config, output_root, device, allow_dir
     candidates_per_scene, max_total_batch_size, max_output_gib = _validate_run_config(
         config
     )
+    trace_config = _trace_config(config)
+    if trace_config["enabled"] and trace_config["cadence"] == 1:
+        if len(indexed_scene_records) != 1:
+            raise ValueError("every-step trace is limited to a single scene")
+    estimated_trace_bytes = 0
+    if trace_config["enabled"]:
+        estimated_trace_bytes = sum(
+            estimate_trace_bytes(
+                config["optimizer"]["n_iter"],
+                trace_config["cadence"],
+                candidates_per_scene,
+                config["generation"]["n_contact"],
+            )
+            for _ in indexed_scene_records
+        )
+        if estimated_trace_bytes > int(max_output_gib * (1024 ** 3)):
+            raise ValueError(
+                "estimated trace exceeds configured max_output_gib before other outputs"
+            )
 
     generation_root = Path(__file__).resolve().parents[2]
     repo_root = generation_root.parent
@@ -593,6 +723,11 @@ def run_generation(indexed_scene_records, config, output_root, device, allow_dir
         "groups": [],
         "failures": [],
         "output_bytes": 0,
+        "trace": {
+            "enabled": trace_config["enabled"],
+            "cadence": trace_config["cadence"],
+            "estimated_uncompressed_bytes": estimated_trace_bytes,
+        },
     }
     _atomic_json(output_root / "run_manifest.json", manifest)
 
@@ -644,22 +779,49 @@ def run_generation(indexed_scene_records, config, output_root, device, allow_dir
                     _append_failure(manifest, failure_by_scene[record.scene_id])
                     group_failure_count += 1
                     continue
-                _, artifact, raw = result_by_scene[record.scene_id]
+                result = result_by_scene[record.scene_id]
+                if len(result) == 3:
+                    _, artifact, raw = result
+                    trace = None
+                else:
+                    _, artifact, raw, trace = result
+                if trace_config["enabled"] and trace is None:
+                    raise RuntimeError(
+                        "trace-enabled synthesis returned no trace for {}".format(
+                            record.scene_id
+                        )
+                    )
                 grasp_path, raw_path = _artifact_paths(output_root, record.scene_id)
+                trace_path = _trace_path(output_root, record.scene_id)
                 try:
                     validate_scene_outputs(
                         record, artifact, raw, candidates_per_scene
                     )
-                    if grasp_path.exists() or raw_path.exists():
+                    if trace is not None:
+                        validate_trace(
+                            trace,
+                            candidate_count=candidates_per_scene,
+                            n_contact=config["generation"]["n_contact"],
+                            expected_n_iter=config["optimizer"]["n_iter"],
+                            raw=raw,
+                        )
+                    if grasp_path.exists() or raw_path.exists() or trace_path.exists():
                         raise RuntimeError(
                             "refusing to overwrite scene output: {}".format(record.scene_id)
                         )
-                    _write_scene_outputs(grasp_path, raw_path, artifact, raw)
+                    _write_scene_outputs(
+                        grasp_path,
+                        raw_path,
+                        artifact,
+                        raw,
+                        trace_path=trace_path,
+                        trace=trace,
+                    )
                     manifest["output_bytes"] = _output_size(output_root)
                     if manifest["output_bytes"] > budget_bytes:
                         raise RuntimeError("output exceeded configured max_output_gib")
                 except Exception as error:
-                    _remove_scene_outputs(grasp_path, raw_path)
+                    _remove_scene_outputs(grasp_path, raw_path, trace_path)
                     _append_failure(
                         manifest,
                         _scene_failure(

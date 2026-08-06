@@ -68,12 +68,71 @@ The run manifest keeps the invariant
 `candidate_count == completed_candidate_count + failed_candidate_count`. A run is `failed` when no
 scene produced a valid artifact and `completed_with_failures` when valid and failed scenes coexist.
 
+## Accepted optimization trace
+
+The optional `trace` config records post-accept optimizer checkpoints into
+`trace/<scene_id>.npz` using schema `dexgraspnet.dgn2k.trace.v1`. It is disabled by default and does
+not change `graspdata` or `raw`:
+
+```json
+"trace": {
+  "enabled": false,
+  "cadence": 100
+}
+```
+
+Each checkpoint is copied to CPU only after `accept_step()` has restored rejected proposals and
+the current energy tensors have been updated. The trace contains step 0 and `n_iter` even when
+they are not cadence multiples. `accepted_count_cumulative` is per candidate; interval acceptance
+shown by the viewer is the difference between adjacent saved checkpoints.
+
+For `N` candidates and `C` contact points, the uncompressed array estimate is approximately
+`K * (N * (31*4 + 6*4 + C*8 + 8) + 16)` bytes for `K` checkpoints. With the default 20 candidates
+and four contacts, a 6000-step every-step trace is about 21.6 MiB per scene, while cadence 100 is
+about 0.22 MiB per scene before NPZ compression. Every-step trace is therefore restricted to one
+scene; a formal multi-scene run must use a coarser cadence and remains subject to `max_output_gib`.
+
+## Interactive viewer
+
+The viewer reads an existing output root and exact DGN2k assets without creating, changing, or
+re-exporting any files. Three-pose mode always uses the saved Bench-compatible artifact. Trace mode
+uses the optional sidecar and reports `optimization trace unavailable` when it is absent.
+
+```bash
+conda run -n dexgraspnet python \
+  grasp_generation/scripts/visualize_bimanbodex_dgn2k.py \
+  --output-root <SYNTHESIS_OUTPUT_ROOT> \
+  --asset-root <BIMANBODEX>/src/curobo/content/assets/object/DGN_2k \
+  --mode three_poses \
+  --host 127.0.0.1 \
+  --port 8080
+```
+
+Trace playback uses the same command with `--mode optimization_trace`. Optional initial selectors
+are `--scene-id`, `--candidate-index`, and `--stage`. On a remote server, keep the viewer bound to
+localhost and forward the selected port:
+
+```bash
+ssh -L 8080:127.0.0.1:8080 <USER>@<SERVER>
+```
+
+Then open `http://127.0.0.1:8080`. Exported stage colors are blue pregrasp, green grasp, and orange
+squeeze. Trace colors are blue current, gray initialization ghost, and green final ghost. World,
+object, and palm axes can be toggled independently. Red active-contact markers are optimizer
+contact candidates, not physical contact forces.
+
+The viewer uses the existing DexGraspNet Shadow MJCF and meshes on CPU. It does not display a table,
+Bench success, simulator state, force arrows, or reconstructed three-pose data. Asset paths, host,
+port, and output roots are supplied by CLI or `BIMANBODEX_DGN2K_ASSET_ROOT`; no machine-specific
+path is embedded in the implementation.
+
 Run the CPU-only adapter and runner/output contracts with:
 
 ```bash
 conda run -n dexgraspnet python -m pytest -q \
   grasp_generation/tests/test_bimanbodex_dgn2k_adapter.py \
-  grasp_generation/tests/test_bimanbodex_dgn2k_runner.py
+  grasp_generation/tests/test_bimanbodex_dgn2k_runner.py \
+  grasp_generation/tests/test_bimanbodex_dgn2k_visualizer.py
 ```
 
 ## CUDA development environment
