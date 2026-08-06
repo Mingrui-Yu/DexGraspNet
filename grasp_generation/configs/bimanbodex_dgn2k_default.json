@@ -1,5 +1,5 @@
 {
-  "schema_version": "dexgraspnet.dgn2k.config.v2",
+  "schema_version": "dexgraspnet.dgn2k.config.v3",
   "experiment": "heur_fix_dgn2k_shadow",
   "generation": {
     "candidates_per_scene": 20,
@@ -12,12 +12,8 @@
     "distance_lower": 0.2,
     "distance_upper": 0.3,
     "jitter_strength": 0.1,
-    "anchor_min_clearance": 0.0,
-    "max_approach_upward_cos": 0.35,
-    "max_lift": 0.2,
-    "max_retries": 32,
-    "max_translation_shift": 0.2,
-    "minimum_clearance": 0.01,
+    "angle_upper": 0.7853981633974483,
+    "max_retries": 1024,
     "theta_lower": -0.5235987755982988,
     "theta_upper": 0.5235987755982988
   },
@@ -39,13 +35,10 @@
   "table": {
     "enabled": true,
     "geometry": "infinite_plane",
-    "clearance_margin": 0.005,
-    "energy_smoothing": 0.002,
-    "optimization_hard_clearance": 0.002,
+    "synthesis_policy": "upstream_table_v1",
+    "diagnostics_policy": "full_hand_proxy_record_only",
     "hard_clearance": 0.0,
     "export_penetration_policy": "record_only",
-    "surface_samples": 2000,
-    "min_surface_points_per_link": 8,
     "palm_proxy": {
       "type": "box",
       "center": [0.0, 0.0, -0.07],

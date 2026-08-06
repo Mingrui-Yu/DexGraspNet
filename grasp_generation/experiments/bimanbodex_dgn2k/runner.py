@@ -195,7 +195,7 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
 
     if not isinstance(raw, dict):
         raise SceneOutputValidationError("raw output must be a dictionary")
-    if raw.get("schema_version") != "dexgraspnet.dgn2k.raw.v2":
+    if raw.get("schema_version") != "dexgraspnet.dgn2k.raw.v3":
         raise SceneOutputValidationError("raw output has an unsupported schema_version")
     if raw.get("scene_id") != record.scene_id:
         raise SceneOutputValidationError("raw scene_id does not match the scene record")
@@ -214,6 +214,26 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
         table_contract.get("enabled"), bool
     ):
         raise SceneOutputValidationError("raw table_contract is invalid")
+    deprecated_raw_fields = {
+        "optimizer_min_table_clearance",
+        "optimizer_exact_min_table_clearance",
+        "trajectory_min_table_clearance",
+        "stage_min_table_clearance",
+        "trajectory_table_clearance",
+        "trajectory_has_table_penetration",
+        "trajectory_frame_has_table_penetration",
+    }
+    if deprecated_raw_fields.intersection(raw):
+        raise SceneOutputValidationError(
+            "raw v3 cannot contain deprecated table clearance fields"
+        )
+    if {
+        "clearance_margin",
+        "optimization_hard_clearance",
+    }.intersection(table_contract):
+        raise SceneOutputValidationError(
+            "raw v3 table_contract cannot contain deprecated synthesis constraints"
+        )
     export_contract = raw.get("export_contract")
     if not isinstance(export_contract, dict):
         raise SceneOutputValidationError("raw export_contract must be a dictionary")
@@ -237,11 +257,13 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
         "bench_joint_limit_clip_delta": (candidate_count, len(BENCH_SHADOW_JOINT_NAMES)),
         "table_plane_world": (4,),
         "table_plane_object": (4,),
-        "optimizer_min_table_clearance": (candidate_count,),
-        "optimizer_exact_min_table_clearance": (candidate_count,),
-        "trajectory_min_table_clearance": (candidate_count,),
-        "stage_min_table_clearance": (candidate_count, 3),
-        "trajectory_table_clearance": (candidate_count, trajectory_frame_count),
+        "optimizer_synthesis_min_table_clearance": (candidate_count,),
+        "optimizer_diagnostic_min_table_clearance": (candidate_count,),
+        "trajectory_diagnostic_min_table_clearance": (candidate_count,),
+        "stage_diagnostic_min_table_clearance": (candidate_count, 3),
+        "trajectory_diagnostic_table_clearance": (
+            candidate_count, trajectory_frame_count
+        ),
     }
     validated_arrays = {}
     for name, shape in array_contracts.items():
@@ -251,8 +273,8 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
         validated_arrays[name] = array
 
     boolean_contracts = {
-        "trajectory_has_table_penetration": (candidate_count,),
-        "trajectory_frame_has_table_penetration": (
+        "trajectory_diagnostic_has_table_penetration": (candidate_count,),
+        "trajectory_diagnostic_frame_has_table_penetration": (
             candidate_count, trajectory_frame_count
         ),
     }
@@ -389,38 +411,60 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
             raise SceneOutputValidationError(
                 "raw table export penetration policy must be record_only"
             )
+        if table_contract.get("synthesis_policy") != "upstream_table_v1":
+            raise SceneOutputValidationError(
+                "raw table synthesis policy must be upstream_table_v1"
+            )
+        if (
+            table_contract.get("diagnostics_policy")
+            != "full_hand_proxy_record_only"
+        ):
+            raise SceneOutputValidationError(
+                "raw table diagnostics policy must be full_hand_proxy_record_only"
+            )
+        if np.any(lift_distance != 0.0):
+            raise SceneOutputValidationError(
+                "upstream_table_v1 initializer lift_distance must be zero"
+            )
+        if set(rejection_counts) != {"angle_above_limit"}:
+            raise SceneOutputValidationError(
+                "upstream_table_v1 initializer must only record angle rejections"
+            )
         penetration_threshold = float(table_contract["hard_clearance"])
         _require_allclose(
             "raw trajectory minima versus per-frame clearance",
-            validated_arrays["trajectory_min_table_clearance"],
-            validated_arrays["trajectory_table_clearance"].min(axis=1),
+            validated_arrays["trajectory_diagnostic_min_table_clearance"],
+            validated_arrays["trajectory_diagnostic_table_clearance"].min(axis=1),
         )
         stage_indices = (0, frames_per_segment - 1, trajectory_frame_count - 1)
         _require_allclose(
             "raw stage clearance versus per-frame clearance",
-            validated_arrays["stage_min_table_clearance"],
-            validated_arrays["trajectory_table_clearance"][:, list(stage_indices)],
+            validated_arrays["stage_diagnostic_min_table_clearance"],
+            validated_arrays["trajectory_diagnostic_table_clearance"][:, list(stage_indices)],
         )
         expected_frame_penetration = (
-            validated_arrays["trajectory_table_clearance"] < penetration_threshold
+            validated_arrays["trajectory_diagnostic_table_clearance"]
+            < penetration_threshold
         )
         if not np.array_equal(
-            validated_booleans["trajectory_frame_has_table_penetration"],
+            validated_booleans["trajectory_diagnostic_frame_has_table_penetration"],
             expected_frame_penetration,
         ):
             raise SceneOutputValidationError(
                 "raw per-frame table penetration flags do not match clearances"
             )
         if not np.array_equal(
-            validated_booleans["trajectory_has_table_penetration"],
+            validated_booleans["trajectory_diagnostic_has_table_penetration"],
             expected_frame_penetration.any(axis=1),
         ):
             raise SceneOutputValidationError(
                 "raw trajectory table penetration flags do not match per-frame flags"
             )
     elif (
-        np.any(validated_booleans["trajectory_has_table_penetration"])
-        or np.any(validated_booleans["trajectory_frame_has_table_penetration"])
+        np.any(validated_booleans["trajectory_diagnostic_has_table_penetration"])
+        or np.any(
+            validated_booleans["trajectory_diagnostic_frame_has_table_penetration"]
+        )
     ):
         raise SceneOutputValidationError(
             "table-disabled raw output cannot report table penetration"
@@ -482,16 +526,13 @@ def _config_namespace(config):
     for section in ("optimizer", "initialization"):
         values.update(config[section])
     values["n_contact"] = config["generation"]["n_contact"]
-    values["pregrasp_distance"] = (
-        config["export"].get("pregrasp_distance", 0.0)
-        if _table_config(config)["enabled"]
-        else 0.0
-    )
     return Namespace(**values)
 
 
 def _validate_run_config(config):
     """Validate write-affecting config values before creating an output root."""
+    if config.get("schema_version") != "dexgraspnet.dgn2k.config.v3":
+        raise ValueError("config must use dexgraspnet.dgn2k.config.v3")
     generation = config.get("generation")
     output = config.get("output")
     if not isinstance(generation, dict) or not isinstance(output, dict):
@@ -520,6 +561,19 @@ def _validate_run_config(config):
             raise ValueError(
                 "table-aware config requires initialization and optimizer dictionaries"
             )
+        deprecated_initialization = {
+            "anchor_min_clearance",
+            "max_approach_upward_cos",
+            "max_lift",
+            "max_translation_shift",
+            "minimum_clearance",
+        }.intersection(initialization)
+        if deprecated_initialization:
+            raise ValueError(
+                "config v3 cannot contain legacy tabletop initializer fields: {}".format(
+                    sorted(deprecated_initialization)
+                )
+            )
         max_retries = initialization.get("max_retries")
         if (
             not isinstance(max_retries, int)
@@ -527,38 +581,17 @@ def _validate_run_config(config):
             or max_retries < 1
         ):
             raise ValueError("initialization.max_retries must be a positive integer")
-        for name in (
-            "minimum_clearance",
-            "max_lift",
-            "max_translation_shift",
-        ):
-            _finite_number(
-                initialization.get(name), "initialization.{}".format(name), 0.0
-            )
-        _finite_number(
-            initialization.get("anchor_min_clearance"),
-            "initialization.anchor_min_clearance",
+        angle_upper = _finite_number(
+            initialization.get("angle_upper"), "initialization.angle_upper", 0.0,
+            strictly=True,
         )
-        approach_cos = _finite_number(
-            initialization.get("max_approach_upward_cos"),
-            "initialization.max_approach_upward_cos",
-        )
-        if not -1.0 <= approach_cos <= 1.0:
-            raise ValueError(
-                "initialization.max_approach_upward_cos must be within [-1, 1]"
-            )
+        if angle_upper > np.pi:
+            raise ValueError("initialization.angle_upper must be at most pi")
         w_tpen = _finite_number(
             optimizer.get("w_tpen"), "optimizer.w_tpen", 0.0
         )
         if w_tpen <= 0.0:
             raise ValueError("optimizer.w_tpen must be positive in table mode")
-        if (
-            float(initialization["minimum_clearance"])
-            < table_config["optimization_hard_clearance"]
-        ):
-            raise ValueError(
-                "initialization.minimum_clearance must cover the optimization hard clearance"
-            )
     _trace_config(config)
     return candidates_per_scene, max_total_batch_size, float(max_output_gib)
 
@@ -586,16 +619,29 @@ def _table_config(config):
         raise ValueError("table.enabled must be a boolean")
     if not enabled:
         return {"enabled": False}
+    deprecated_table = {
+        "clearance_margin",
+        "energy_smoothing",
+        "optimization_hard_clearance",
+        "surface_samples",
+        "min_surface_points_per_link",
+    }.intersection(table)
+    if deprecated_table:
+        raise ValueError(
+            "config v3 cannot contain legacy tabletop synthesis fields: {}".format(
+                sorted(deprecated_table)
+            )
+        )
     if table.get("geometry") != "infinite_plane":
         raise ValueError("table.geometry must be infinite_plane")
+    if table.get("synthesis_policy") != "upstream_table_v1":
+        raise ValueError("table.synthesis_policy must be upstream_table_v1")
+    if table.get("diagnostics_policy") != "full_hand_proxy_record_only":
+        raise ValueError(
+            "table.diagnostics_policy must be full_hand_proxy_record_only"
+        )
     if table.get("export_penetration_policy") != "record_only":
         raise ValueError("table.export_penetration_policy must be record_only")
-    surface_samples = table.get("surface_samples")
-    minimum_samples = table.get("min_surface_points_per_link")
-    if not isinstance(surface_samples, int) or isinstance(surface_samples, bool) or surface_samples < 1:
-        raise ValueError("table.surface_samples must be a positive integer")
-    if not isinstance(minimum_samples, int) or isinstance(minimum_samples, bool) or minimum_samples < 1:
-        raise ValueError("table.min_surface_points_per_link must be a positive integer")
     proxy = table.get("palm_proxy")
     if not isinstance(proxy, dict) or proxy.get("type") != "box":
         raise ValueError("table.palm_proxy must be a box dictionary")
@@ -608,18 +654,8 @@ def _table_config(config):
     return {
         "enabled": True,
         "geometry": "infinite_plane",
-        "surface_samples": surface_samples,
-        "min_surface_points_per_link": minimum_samples,
-        "clearance_margin": _finite_number(
-            table.get("clearance_margin"), "table.clearance_margin", 0.0
-        ),
-        "energy_smoothing": _finite_number(
-            table.get("energy_smoothing"), "table.energy_smoothing", 0.0, strictly=True
-        ),
-        "optimization_hard_clearance": _finite_number(
-            table.get("optimization_hard_clearance"),
-            "table.optimization_hard_clearance",
-        ),
+        "synthesis_policy": "upstream_table_v1",
+        "diagnostics_policy": "full_hand_proxy_record_only",
         "hard_clearance": _finite_number(
             table.get("hard_clearance"), "table.hard_clearance"
         ),
@@ -733,20 +769,16 @@ def _optimize_hand_model(
     weights,
     n_iter,
     trace_config,
-    optimization_hard_clearance,
     torch,
 ):
     """Run annealing and optionally capture post-accept checkpoints."""
     energy_values = list(cal_energy(hand_model, object_model, verbose=True, **weights))
     energy_values[0].sum().backward(retain_graph=True)
-    table_min_clearance = hand_model.last_table_sampled_min_clearance.detach().clone()
+    synthesis_min_clearance = (
+        hand_model.last_table_synthesis_min_clearance.detach().clone()
+    )
     recorder = None
     accepted_count = None
-    table_rejected_count = torch.zeros(
-        hand_model.hand_pose.shape[0],
-        dtype=torch.long,
-        device=hand_model.hand_pose.device,
-    )
     if trace_config["enabled"]:
         recorder = OptimizationTraceRecorder(n_iter, trace_config["cadence"])
         accepted_count = torch.zeros(
@@ -762,8 +794,7 @@ def _optimize_hand_model(
             optimizer.starting_temperature,
             optimizer.step_size,
             accepted_count,
-            table_min_clearance,
-            table_rejected_count,
+            synthesis_min_clearance,
         )
 
     for step in range(1, n_iter + 1):
@@ -771,18 +802,14 @@ def _optimize_hand_model(
         optimizer.zero_grad()
         new_values = list(cal_energy(hand_model, object_model, verbose=True, **weights))
         new_values[0].sum().backward(retain_graph=True)
-        new_table_min_clearance = (
-            hand_model.last_table_sampled_min_clearance.detach().clone()
+        new_synthesis_min_clearance = (
+            hand_model.last_table_synthesis_min_clearance.detach().clone()
         )
-        force_reject = new_table_min_clearance < float(optimization_hard_clearance)
         with torch.no_grad():
-            accept, temperature = optimizer.accept_step(
-                energy_values[0], new_values[0], force_reject=force_reject
-            )
+            accept, temperature = optimizer.accept_step(energy_values[0], new_values[0])
             for current, new in zip(energy_values, new_values):
                 current[accept] = new[accept]
-            table_min_clearance[accept] = new_table_min_clearance[accept]
-            table_rejected_count += force_reject.to(dtype=torch.long)
+            synthesis_min_clearance[accept] = new_synthesis_min_clearance[accept]
             if recorder is not None:
                 accepted_count += accept.to(dtype=torch.long)
                 recorder.record(
@@ -793,12 +820,11 @@ def _optimize_hand_model(
                     temperature,
                     current_step_size,
                     accepted_count,
-                    table_min_clearance,
-                    table_rejected_count,
+                    synthesis_min_clearance,
                 )
     return (
         energy_values,
-        table_min_clearance,
+        synthesis_min_clearance,
         recorder.finalize() if recorder is not None else None,
     )
 
@@ -909,10 +935,8 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
             mesh_path="mjcf/meshes",
             contact_points_path="mjcf/contact_points.json",
             penetration_points_path="mjcf/penetration_points.json",
-            n_surface_points=table_config.get("surface_samples", 0),
-            min_surface_points_per_link=table_config.get(
-                "min_surface_points_per_link", 0
-            ),
+            n_surface_points=0,
+            min_surface_points_per_link=0,
             palm_proxy=palm_proxy,
             device=torch_device,
         )
@@ -977,12 +1001,10 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
         "table_plane_parameters": (
             object_model.table_plane_object_tensor if table_config["enabled"] else None
         ),
-        "table_clearance_margin": table_config.get("clearance_margin", 0.0),
-        "table_smoothing": table_config.get("energy_smoothing", 0.002),
         "include_table_term": True,
     }
     trace_config = _trace_config(config)
-    energy_values, optimizer_table_clearance, group_trace = _optimize_hand_model(
+    energy_values, optimizer_synthesis_clearance, group_trace = _optimize_hand_model(
         hand_model,
         object_model,
         optimizer,
@@ -990,7 +1012,6 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
         weights,
         optimizer_config["n_iter"],
         trace_config,
-        table_config.get("optimization_hard_clearance", -1.0),
         torch,
     )
 
@@ -1000,13 +1021,13 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
     final_pose_numpy = final_pose.detach().cpu().numpy()
     initial_pose_numpy = initial_hand_pose.detach().cpu().numpy()
     energies_numpy = [value.detach().cpu().numpy() for value in energy_values]
-    optimizer_table_clearance_numpy = (
-        optimizer_table_clearance.detach().cpu().numpy()
+    optimizer_synthesis_clearance_numpy = (
+        optimizer_synthesis_clearance.detach().cpu().numpy()
     )
     if table_config["enabled"]:
         with torch.no_grad():
             hand_model.set_parameters(final_pose)
-            optimizer_exact_clearance_numpy = (
+            optimizer_diagnostic_clearance_numpy = (
                 hand_model.table_min_clearance(
                     object_model.table_plane_object_tensor
                 )
@@ -1015,8 +1036,8 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
                 .numpy()
             )
     else:
-        optimizer_exact_clearance_numpy = np.zeros_like(
-            optimizer_table_clearance_numpy
+        optimizer_diagnostic_clearance_numpy = np.zeros_like(
+            optimizer_synthesis_clearance_numpy
         )
     initialization_attempts = (
         initialization_diagnostics["attempts"].detach().cpu().numpy()
@@ -1101,8 +1122,8 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
                     trajectory_min_clearance,
                     stage_min_clearance,
                     trajectory_clearance,
-                    trajectory_has_table_penetration,
-                    trajectory_frame_has_table_penetration,
+                    trajectory_diagnostic_has_penetration,
+                    trajectory_diagnostic_frame_has_penetration,
                 ) = _trajectory_table_clearance(
                     hand_model,
                     candidates,
@@ -1118,14 +1139,14 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
                 trajectory_clearance = np.zeros(
                     (batch_size, frame_count), dtype=np.float32
                 )
-                trajectory_has_table_penetration = np.zeros(
+                trajectory_diagnostic_has_penetration = np.zeros(
                     batch_size, dtype=np.bool_
                 )
-                trajectory_frame_has_table_penetration = np.zeros(
+                trajectory_diagnostic_frame_has_penetration = np.zeros(
                     (batch_size, frame_count), dtype=np.bool_
                 )
             raw = {
-                "schema_version": "dexgraspnet.dgn2k.raw.v2",
+                "schema_version": "dexgraspnet.dgn2k.raw.v3",
                 "scene_id": record.scene_id,
                 "scale": record.scale,
                 "dex_joint_names": list(DEX_SHADOW_JOINT_NAMES),
@@ -1150,9 +1171,11 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
                 "table_contract": {
                     "enabled": table_config["enabled"],
                     "geometry": table_config.get("geometry", "disabled"),
-                    "clearance_margin": table_config.get("clearance_margin", 0.0),
-                    "optimization_hard_clearance": table_config.get(
-                        "optimization_hard_clearance", -1.0
+                    "synthesis_policy": table_config.get(
+                        "synthesis_policy", "disabled"
+                    ),
+                    "diagnostics_policy": table_config.get(
+                        "diagnostics_policy", "disabled"
                     ),
                     "hard_clearance": table_config.get("hard_clearance", -1.0),
                     "export_penetration_policy": table_config.get(
@@ -1172,26 +1195,26 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
                     else np.zeros(4),
                     dtype=np.float32,
                 ),
-                "optimizer_min_table_clearance": optimizer_table_clearance_numpy[
+                "optimizer_synthesis_min_table_clearance": optimizer_synthesis_clearance_numpy[
                     start:end
                 ].astype(np.float32),
-                "optimizer_exact_min_table_clearance": optimizer_exact_clearance_numpy[
+                "optimizer_diagnostic_min_table_clearance": optimizer_diagnostic_clearance_numpy[
                     start:end
                 ].astype(np.float32),
-                "trajectory_min_table_clearance": np.asarray(
+                "trajectory_diagnostic_min_table_clearance": np.asarray(
                     trajectory_min_clearance, dtype=np.float32
                 ),
-                "stage_min_table_clearance": np.asarray(
+                "stage_diagnostic_min_table_clearance": np.asarray(
                     stage_min_clearance, dtype=np.float32
                 ),
-                "trajectory_table_clearance": np.asarray(
+                "trajectory_diagnostic_table_clearance": np.asarray(
                     trajectory_clearance, dtype=np.float32
                 ),
-                "trajectory_has_table_penetration": np.asarray(
-                    trajectory_has_table_penetration, dtype=np.bool_
+                "trajectory_diagnostic_has_table_penetration": np.asarray(
+                    trajectory_diagnostic_has_penetration, dtype=np.bool_
                 ),
-                "trajectory_frame_has_table_penetration": np.asarray(
-                    trajectory_frame_has_table_penetration, dtype=np.bool_
+                "trajectory_diagnostic_frame_has_table_penetration": np.asarray(
+                    trajectory_diagnostic_frame_has_penetration, dtype=np.bool_
                 ),
                 "initializer": {
                     "attempts": initialization_attempts[start:end].astype(np.int32),
@@ -1280,7 +1303,7 @@ def run_generation(indexed_scene_records, config, output_root, device, allow_dir
     output_root.mkdir(parents=True)
     _atomic_json(output_root / "resolved_config.json", config)
     manifest = {
-        "schema_version": "dexgraspnet.dgn2k.run.v2",
+        "schema_version": "dexgraspnet.dgn2k.run.v3",
         "status": "running",
         "started_at": utc_now(),
         "finished_at": None,
@@ -1297,16 +1320,14 @@ def run_generation(indexed_scene_records, config, output_root, device, allow_dir
             "max_joint_limit_clip_abs_rad": 0.0,
         },
         "table_statistics": {
-            "min_optimizer_sampled_clearance_m": None,
-            "min_optimizer_exact_clearance_m": None,
-            "min_export_trajectory_clearance_m": None,
-            "export_penetrating_scene_count": 0,
-            "export_penetrating_candidate_count": 0,
-            "export_penetrating_frame_count": 0,
-            "export_checked_frame_count": 0,
+            "min_optimizer_synthesis_clearance_m": None,
+            "min_optimizer_diagnostic_clearance_m": None,
+            "min_export_trajectory_diagnostic_clearance_m": None,
+            "export_diagnostic_penetrating_scene_count": 0,
+            "export_diagnostic_penetrating_candidate_count": 0,
+            "export_diagnostic_penetrating_frame_count": 0,
+            "export_diagnostic_checked_frame_count": 0,
             "initializer_retry_count": 0,
-            "initializer_lifted_candidate_count": 0,
-            "max_initializer_lift_m": 0.0,
         },
         "completed_scenes": [],
         "groups": [],
@@ -1320,7 +1341,7 @@ def run_generation(indexed_scene_records, config, output_root, device, allow_dir
         "table": _table_config(config),
         "bench_validation": {
             "status": "deferred",
-            "reason": "BimanDexGraspBench is outside the approved Issue #3 phase",
+            "reason": "Issue #36 preserves the public Bench artifact; simulator validation is deferred",
         },
     }
     _atomic_json(output_root / "run_manifest.json", manifest)
@@ -1440,16 +1461,16 @@ def run_generation(indexed_scene_records, config, output_root, device, allow_dir
                 table_statistics = manifest["table_statistics"]
                 for field, raw_name in (
                     (
-                        "min_optimizer_sampled_clearance_m",
-                        "optimizer_min_table_clearance",
+                        "min_optimizer_synthesis_clearance_m",
+                        "optimizer_synthesis_min_table_clearance",
                     ),
                     (
-                        "min_optimizer_exact_clearance_m",
-                        "optimizer_exact_min_table_clearance",
+                        "min_optimizer_diagnostic_clearance_m",
+                        "optimizer_diagnostic_min_table_clearance",
                     ),
                     (
-                        "min_export_trajectory_clearance_m",
-                        "trajectory_min_table_clearance",
+                        "min_export_trajectory_diagnostic_clearance_m",
+                        "trajectory_diagnostic_min_table_clearance",
                     ),
                 ):
                     values = np.asarray(raw[raw_name])
@@ -1461,36 +1482,27 @@ def run_generation(indexed_scene_records, config, output_root, device, allow_dir
                         )
                 if raw["table_contract"]["enabled"]:
                     trajectory_penetration = np.asarray(
-                        raw["trajectory_has_table_penetration"]
+                        raw["trajectory_diagnostic_has_table_penetration"]
                     )
                     frame_penetration = np.asarray(
-                        raw["trajectory_frame_has_table_penetration"]
+                        raw["trajectory_diagnostic_frame_has_table_penetration"]
                     )
-                    table_statistics["export_penetrating_candidate_count"] += int(
+                    table_statistics["export_diagnostic_penetrating_candidate_count"] += int(
                         np.count_nonzero(trajectory_penetration)
                     )
-                    table_statistics["export_penetrating_frame_count"] += int(
+                    table_statistics["export_diagnostic_penetrating_frame_count"] += int(
                         np.count_nonzero(frame_penetration)
                     )
-                    table_statistics["export_checked_frame_count"] += int(
+                    table_statistics["export_diagnostic_checked_frame_count"] += int(
                         frame_penetration.size
                     )
                     if np.any(trajectory_penetration):
-                        table_statistics["export_penetrating_scene_count"] += 1
+                        table_statistics["export_diagnostic_penetrating_scene_count"] += 1
                 initializer = raw["initializer"]
                 attempts = np.asarray(initializer["attempts"])
-                lifts = np.asarray(initializer["lift_distance"])
                 table_statistics["initializer_retry_count"] += int(
                     np.maximum(attempts - 1, 0).sum()
                 )
-                table_statistics["initializer_lifted_candidate_count"] += int(
-                    np.count_nonzero(lifts > 0.0)
-                )
-                if lifts.size:
-                    table_statistics["max_initializer_lift_m"] = max(
-                        table_statistics["max_initializer_lift_m"],
-                        float(np.max(lifts)),
-                    )
                 group_completed_count += 1
         except Exception as error:
             completed_ids = {
