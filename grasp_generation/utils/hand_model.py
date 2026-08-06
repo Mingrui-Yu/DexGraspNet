@@ -7,8 +7,10 @@ Description: Class HandModel
 
 import os
 import json
+import math
 import numpy as np
 import torch
+import torch.nn.functional as F
 from utils.rot6d import robust_compute_rotation_matrix_from_ortho6d
 import pytorch_kinematics as pk
 import plotly.graph_objects as go
@@ -18,8 +20,71 @@ import trimesh as tm
 from torchsdf import index_vertices_by_faces, compute_sdf
 
 
+def allocate_surface_samples(areas, total_samples, minimum_per_link=0):
+    """Allocate an exact sample budget with deterministic per-link coverage."""
+    if not isinstance(total_samples, int) or isinstance(total_samples, bool) or total_samples < 0:
+        raise ValueError("total_samples must be a non-negative integer")
+    if (
+        not isinstance(minimum_per_link, int)
+        or isinstance(minimum_per_link, bool)
+        or minimum_per_link < 0
+    ):
+        raise ValueError("minimum_per_link must be a non-negative integer")
+    names = list(areas)
+    if not names:
+        return {}
+    if total_samples < minimum_per_link * len(names):
+        raise ValueError("surface sample budget cannot satisfy per-link coverage")
+    values = np.asarray([float(areas[name]) for name in names], dtype=np.float64)
+    if not np.all(np.isfinite(values)) or np.any(values <= 0.0):
+        raise ValueError("link surface areas must be positive and finite")
+    remaining = total_samples - minimum_per_link * len(names)
+    exact = remaining * values / values.sum()
+    extra = np.floor(exact).astype(np.int64)
+    leftover = remaining - int(extra.sum())
+    if leftover:
+        order = sorted(
+            range(len(names)), key=lambda index: (-(exact[index] - extra[index]), names[index])
+        )
+        for index in order[:leftover]:
+            extra[index] += 1
+    return {
+        name: int(minimum_per_link + extra[index])
+        for index, name in enumerate(names)
+    }
+
+
+def _box_boundary_points(center, half_extents, device):
+    """Return a deterministic 3x3x3 boundary grid for a palm-fixed box."""
+    center = torch.tensor(center, dtype=torch.float, device=device)
+    half_extents = torch.tensor(half_extents, dtype=torch.float, device=device)
+    if center.shape != (3,) or half_extents.shape != (3,):
+        raise ValueError("palm proxy center and half_extents must be 3-vectors")
+    if not torch.isfinite(center).all() or not torch.isfinite(half_extents).all():
+        raise ValueError("palm proxy values must be finite")
+    if not torch.all(half_extents > 0.0):
+        raise ValueError("palm proxy half_extents must be positive")
+    coordinates = []
+    for x in (-1.0, 0.0, 1.0):
+        for y in (-1.0, 0.0, 1.0):
+            for z in (-1.0, 0.0, 1.0):
+                if max(abs(x), abs(y), abs(z)) == 1.0:
+                    coordinates.append((x, y, z))
+    return center + torch.tensor(coordinates, dtype=torch.float, device=device) * half_extents
+
+
 class HandModel:
-    def __init__(self, mjcf_path, mesh_path, contact_points_path, penetration_points_path, n_surface_points=0, device='cpu'):
+    def __init__(
+        self,
+        mjcf_path,
+        mesh_path,
+        contact_points_path,
+        penetration_points_path,
+        n_surface_points=0,
+        min_surface_points_per_link=0,
+        palm_proxy=None,
+        device='cpu',
+    ):
         """
         Create a Hand Model for a MJCF robot
         
@@ -35,6 +100,10 @@ class HandModel:
             path to hand-selected penetration keypoints
         n_surface_points: int
             number of points to sample from surface of hand, use fps
+        min_surface_points_per_link: int
+            deterministic minimum sample coverage for every collision link
+        palm_proxy: dict | None
+            optional palm-fixed conservative box with center and half_extents
         device: str | torch.Device
             device for torch tensors
         """
@@ -62,6 +131,7 @@ class HandModel:
                 link_vertices = []
                 link_faces = []
                 n_link_vertices = 0
+                table_capsules = []
                 for visual in body.link.visuals:
                     scale = torch.tensor([1, 1, 1], dtype=torch.float, device=device)
                     if visual.geom_type == "box":
@@ -70,6 +140,20 @@ class HandModel:
                         link_mesh.vertices *= visual.geom_param.detach().cpu().numpy()
                     elif visual.geom_type == "capsule":
                         link_mesh = tm.primitives.Capsule(radius=visual.geom_param[0], height=visual.geom_param[1] * 2).apply_translation((0, 0, -visual.geom_param[1]))
+                        half_height = float(visual.geom_param[1])
+                        endpoints = torch.tensor(
+                            [[0.0, 0.0, -half_height], [0.0, 0.0, half_height]],
+                            dtype=torch.float,
+                            device=device,
+                        )
+                        table_capsules.append(
+                            {
+                                'endpoints': visual.offset.to(self.device).transform_points(
+                                    endpoints
+                                ),
+                                'radius': float(visual.geom_param[0]),
+                            }
+                        )
                     elif visual.geom_type == "mesh":
                         link_mesh = tm.load_mesh(os.path.join(mesh_path, visual.geom_param[0].split(":")[1]+".obj"), process=False)
                         if visual.geom_param[1] is not None:
@@ -91,6 +175,7 @@ class HandModel:
                     'faces': link_faces,
                     'contact_candidates': contact_candidates,
                     'penetration_keypoints': penetration_keypoints,
+                    'table_capsules': table_capsules,
                 }
                 if link_name in ['robot0:palm', 'robot0:palm_child', 'robot0:lfmetacarpal_child']:
                     link_face_verts = index_vertices_by_faces(link_vertices, link_faces)
@@ -121,9 +206,9 @@ class HandModel:
 
         # sample surface points
 
-        total_area = sum(areas.values())
-        num_samples = dict([(link_name, int(areas[link_name] / total_area * n_surface_points)) for link_name in self.mesh])
-        num_samples[list(num_samples.keys())[0]] += n_surface_points - sum(num_samples.values())
+        num_samples = allocate_surface_samples(
+            areas, n_surface_points, min_surface_points_per_link
+        )
         for link_name in self.mesh:
             if num_samples[link_name] == 0:
                 self.mesh[link_name]['surface_points'] = torch.tensor([], dtype=torch.float, device=device).reshape(0, 3)
@@ -131,8 +216,24 @@ class HandModel:
             mesh = pytorch3d.structures.Meshes(self.mesh[link_name]['vertices'].unsqueeze(0), self.mesh[link_name]['faces'].unsqueeze(0))
             dense_point_cloud = pytorch3d.ops.sample_points_from_meshes(mesh, num_samples=100 * num_samples[link_name])
             surface_points = pytorch3d.ops.sample_farthest_points(dense_point_cloud, K=num_samples[link_name])[0][0]
-            surface_points.to(dtype=float, device=device)
-            self.mesh[link_name]['surface_points'] = surface_points
+            self.mesh[link_name]['surface_points'] = surface_points.to(
+                dtype=torch.float, device=device
+            )
+
+        self.palm_proxy_surface_points = None
+        self.palm_proxy_config = None
+        if palm_proxy is not None:
+            if not isinstance(palm_proxy, dict):
+                raise ValueError("palm_proxy must be a dictionary")
+            center = palm_proxy.get('center')
+            half_extents = palm_proxy.get('half_extents')
+            self.palm_proxy_surface_points = _box_boundary_points(
+                center, half_extents, device
+            )
+            self.palm_proxy_config = {
+                'center': [float(value) for value in center],
+                'half_extents': [float(value) for value in half_extents],
+            }
 
         # indexing
 
@@ -158,6 +259,7 @@ class HandModel:
         self.global_rotation = None
         self.current_status = None
         self.contact_points = None
+        self.last_table_sampled_min_clearance = None
 
     def set_parameters(self, hand_pose, contact_point_indices=None):
         """
@@ -280,6 +382,115 @@ class HandModel:
         points = torch.cat(points, dim=-2).to(self.device)
         points = points @ self.global_rotation.transpose(1, 2) + self.global_translation.unsqueeze(1)
         return points
+
+    def _points_in_hand_frame(self, link_name, points):
+        """Transform one link-local point set into the optimizer hand frame."""
+        batch_size = self.global_translation.shape[0]
+        transformed = self.current_status[link_name].transform_points(points)
+        if transformed.ndim == 2:
+            transformed = transformed.unsqueeze(0).expand(batch_size, -1, -1)
+        return transformed @ self.global_rotation.transpose(1, 2) + self.global_translation.unsqueeze(1)
+
+    def _proxy_points_in_hand_frame(self):
+        if self.palm_proxy_surface_points is None:
+            return None
+        batch_size = self.global_translation.shape[0]
+        points = self.palm_proxy_surface_points.unsqueeze(0).expand(batch_size, -1, -1)
+        return points @ self.global_rotation.transpose(1, 2) + self.global_translation.unsqueeze(1)
+
+    def table_penetration_energy(self, plane_parameters, margin=0.005, smoothing=0.002):
+        """Return smooth-margin table energy and sampled minimum clearance.
+
+        Energy is a sum of normalized smooth maximum penetrations, one per
+        collision link plus the palm-fixed proxy. This avoids biasing the
+        objective toward large links while retaining gradients near the most
+        violating point on each link.
+        """
+        if not np.isfinite(margin) or margin < 0.0:
+            raise ValueError("table margin must be finite and non-negative")
+        if not np.isfinite(smoothing) or smoothing <= 0.0:
+            raise ValueError("table smoothing must be positive and finite")
+        plane_parameters = torch.as_tensor(
+            plane_parameters, dtype=torch.float, device=self.device
+        )
+        batch_size = self.global_translation.shape[0]
+        if plane_parameters.shape != (batch_size, 4):
+            raise ValueError("plane_parameters must have shape [B, 4]")
+        energies = []
+        minima = []
+
+        def accumulate(points):
+            clearance = (
+                points * plane_parameters[:, None, :3]
+            ).sum(dim=-1) + plane_parameters[:, None, 3]
+            minima.append(clearance.min(dim=1).values)
+            scaled_depth = (float(margin) - clearance) / float(smoothing)
+            log_mean_exp = torch.logsumexp(scaled_depth, dim=1) - math.log(
+                clearance.shape[1]
+            )
+            energies.append(float(smoothing) * F.softplus(log_mean_exp))
+
+        for link_name in self.mesh:
+            points = self.mesh[link_name]['surface_points']
+            if points.shape[0]:
+                accumulate(self._points_in_hand_frame(link_name, points))
+        proxy_points = self._proxy_points_in_hand_frame()
+        if proxy_points is not None:
+            accumulate(proxy_points)
+        if not energies:
+            raise ValueError("table energy requires sampled hand or proxy geometry")
+        minimum = torch.stack(minima, dim=1).min(dim=1).values
+        self.last_table_sampled_min_clearance = minimum
+        return torch.stack(energies, dim=1).sum(dim=1), minimum
+
+    def table_min_clearance(self, plane_parameters, proxy_only=False):
+        """Return the hard minimum clearance over collision-mesh vertices."""
+        plane_parameters = torch.as_tensor(
+            plane_parameters, dtype=torch.float, device=self.device
+        )
+        batch_size = self.global_translation.shape[0]
+        if plane_parameters.shape != (batch_size, 4):
+            raise ValueError("plane_parameters must have shape [B, 4]")
+        minima = []
+
+        def accumulate(points):
+            clearance = (
+                points * plane_parameters[:, None, :3]
+            ).sum(dim=-1) + plane_parameters[:, None, 3]
+            minima.append(clearance.min(dim=1).values)
+
+        if not proxy_only:
+            for link_name in self.mesh:
+                accumulate(
+                    self._points_in_hand_frame(
+                        link_name, self.mesh[link_name]['vertices']
+                    )
+                )
+                for capsule in self.mesh[link_name]['table_capsules']:
+                    endpoints = self._points_in_hand_frame(
+                        link_name, capsule['endpoints']
+                    )
+                    clearance = (
+                        endpoints * plane_parameters[:, None, :3]
+                    ).sum(dim=-1) + plane_parameters[:, None, 3]
+                    minima.append(
+                        clearance.min(dim=1).values - capsule['radius']
+                    )
+        proxy_points = self._proxy_points_in_hand_frame()
+        if proxy_points is not None:
+            accumulate(proxy_points)
+        if not minima:
+            raise ValueError("hard table clearance requires collision geometry")
+        return torch.stack(minima, dim=1).min(dim=1).values
+
+    def table_proxy_min_clearance(self, plane_parameters):
+        """Return hard clearance for only the palm-fixed wrist/forearm proxy."""
+        if self.palm_proxy_surface_points is None:
+            batch_size = self.global_translation.shape[0]
+            return torch.full(
+                (batch_size,), float('inf'), dtype=torch.float, device=self.device
+            )
+        return self.table_min_clearance(plane_parameters, proxy_only=True)
 
     def get_contact_candidates(self):
         """

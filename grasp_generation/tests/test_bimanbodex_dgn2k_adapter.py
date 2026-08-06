@@ -23,11 +23,14 @@ from experiments.bimanbodex_dgn2k.contracts import (  # noqa: E402
     dex_to_bench_joints,
     discover_scene_paths,
     fixed_joint_delta_v1,
+    interpolate_bench_stages,
     is_official_scale,
     load_scene_record,
     make_bimanbodex_artifact,
     matrix_to_quaternion_wxyz,
+    plane_world_to_object,
     quaternion_wxyz_to_matrix,
+    spatial_fixed_joint_delta_v2,
 )
 
 
@@ -54,7 +57,11 @@ class BimanBODexDGN2kContractTest(unittest.TestCase):
                     "scale": np.array([0.06, 0.06, 0.06]),
                     "pose": np.array([1.0, 2.0, 3.0, 1.0, 0.0, 0.0, 0.0]),
                 },
-                "table": {"type": "cuboid"},
+                "table": {
+                    "type": "plane",
+                    "pose": np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+                    "size": np.array([0.0, 0.0, 1.0]),
+                },
             },
         }
         np.save(str(self.scene_path), config, allow_pickle=True)
@@ -71,12 +78,21 @@ class BimanBODexDGN2kContractTest(unittest.TestCase):
         self.assertEqual(len(record.mesh_sha256), 64)
         self.assertEqual(len(record.scene_sha256), 64)
         self.assertNotIn(str(self.root), json.dumps(record.to_manifest()))
+        np.testing.assert_allclose(record.table_plane_world, [0.0, 0.0, 1.0, 0.0])
+        np.testing.assert_allclose(record.table_plane_object, [0.0, 0.0, 1.0, 3.0])
 
     def test_scene_loader_rejects_anisotropic_scale(self):
         config = np.load(str(self.scene_path), allow_pickle=True).item()
         config["scene"][self.object_id]["scale"] = np.array([0.06, 0.07, 0.06])
         np.save(str(self.scene_path), config, allow_pickle=True)
         with self.assertRaisesRegex(ValueError, "isotropic"):
+            load_scene_record(self.scene_path, self.scene_root, "stored/scene_cfg")
+
+    def test_scene_loader_rejects_non_plane_table_geometry(self):
+        config = np.load(str(self.scene_path), allow_pickle=True).item()
+        config["scene"]["table"]["type"] = "cuboid"
+        np.save(str(self.scene_path), config, allow_pickle=True)
+        with self.assertRaisesRegex(ValueError, "type=plane"):
             load_scene_record(self.scene_path, self.scene_root, "stored/scene_cfg")
 
     def test_reference_union_maps_grasp_names_to_scenes(self):
@@ -159,6 +175,27 @@ class BimanBODexDGN2kContractTest(unittest.TestCase):
         np.testing.assert_array_equal(stages[:, unchanged_index], 0.0)
         np.testing.assert_array_equal(stages[:, :7], np.tile(grasp[:7], (3, 1)))
 
+    def test_spatial_pregrasp_moves_opposite_hand_approach_axis(self):
+        grasp = np.zeros(7 + len(BENCH_SHADOW_JOINT_NAMES), dtype=np.float64)
+        grasp[3] = 1.0
+        stages = spatial_fixed_joint_delta_v2(grasp, pregrasp_distance=0.08)
+        np.testing.assert_allclose(stages[0, :3], [0.0, 0.0, -0.08])
+        np.testing.assert_allclose(stages[1:, :3], 0.0)
+        frames, stage_indices = interpolate_bench_stages(stages, frames_per_segment=3)
+        self.assertEqual(frames.shape, (5, 29))
+        self.assertEqual(stage_indices, (0, 2, 4))
+        np.testing.assert_allclose(frames[list(stage_indices)], stages)
+
+    def test_world_plane_transform_does_not_apply_object_scale(self):
+        half_angle = np.pi / 4.0
+        object_pose = np.array(
+            [1.0, 2.0, 3.0, np.cos(half_angle), 0.0, np.sin(half_angle), 0.0]
+        )
+        plane_object = plane_world_to_object(
+            [0.0, 0.0, 1.0, 0.0], object_pose
+        )
+        np.testing.assert_allclose(plane_object, [-1.0, 0.0, 0.0, 3.0], atol=1e-7)
+
     def test_artifact_shape_and_joint_contract(self):
         candidates = np.zeros((20, 3, 29), dtype=np.float32)
         artifact = make_bimanbodex_artifact(candidates, "stored/scene.npy")
@@ -199,6 +236,11 @@ class BimanBODexDGN2kContractTest(unittest.TestCase):
         self.assertEqual(config["optimizer"]["w_pen"], 100.0)
         self.assertEqual(config["optimizer"]["w_spen"], 10.0)
         self.assertEqual(config["optimizer"]["w_joints"], 1.0)
+        self.assertEqual(config["optimizer"]["w_tpen"], 40.0)
+        self.assertEqual(config["schema_version"], "dexgraspnet.dgn2k.config.v2")
+        self.assertEqual(config["table"]["geometry"], "infinite_plane")
+        self.assertTrue(config["table"]["enabled"])
+        self.assertEqual(config["export"]["policy"], "spatial_fixed_joint_delta_v2")
         self.assertEqual(config["trace"], {"enabled": False, "cadence": 100})
 
 

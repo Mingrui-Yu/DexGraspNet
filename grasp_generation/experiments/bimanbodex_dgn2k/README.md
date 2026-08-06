@@ -1,8 +1,10 @@
 # BimanBODex DGN2k adapter
 
-This experiment keeps the upstream DexGraspNet optimizer unchanged while replacing its random
-`coacd/decomposed.obj` and scale choices with the exact target object's `mesh/simplified.obj` and
-isotropic scale from a BimanBODex DGN2k scene config.
+This experiment adapts DexGraspNet synthesis to the exact target object's `mesh/simplified.obj`,
+scene scale, world pose, and tabletop plane from a BimanBODex DGN2k scene config. Table-aware mode
+adds bounded initialization, a differentiable collision term, annealing rollback, and an exported
+trajectory hard gate. The original free-space initializer remains available by setting
+`table.enabled` to `false`.
 
 ## Contracts
 
@@ -11,18 +13,44 @@ isotropic scale from a BimanBODex DGN2k scene config.
   same relative path under `DGN_2k/scene_cfg` without `_grasp`.
 - The target is `task.obj_name`. Its scene entry must be a rigid object with a positive isotropic
   scale and an exact `mesh/simplified.obj` asset. Both files are SHA256-recorded.
+- Table-aware mode requires the scene `table` entry to use `type=plane`, a finite normalized pose,
+  and a nonzero local normal in `size`. Collision uses the infinite free half-space
+  `n_W.dot(x_W) + d_W >= 0`; the checked-in DGN2k scenes resolve to the world plane `z=0`.
 - `scale` is the dimensionless isotropic multiplier applied to `simplified.obj` coordinates; the
   scaled geometry is in meters. `full` keeps the DGN2k range `[0.02, 0.30]`; `official` keeps the
   inclusive DexGraspNet interval `[0.06, 0.15]`. The official bounds are the minimum and maximum
   of the upstream `utils/object_model.py` fixed scale choices; DGN2k scenes retain their exact
   configured values rather than being rounded to those choices.
-- Optimization occurs in the object frame. Export composes `T_WH = T_WO @ T_OH`, uses `[xyz,
-  qw, qx, qy, qz]`, maps the 22 Shadow joints to Bench `rh_*` order, and emits
-  `fixed_joint_delta_v1` stages in `pregrasp, grasp, squeeze` order. Because the upstream optimizer
-  uses a soft joint-limit penalty, mapped grasp joints are clipped to Bench limits; raw Dex values,
-  per-value clip deltas, clip counts, and maximum clip magnitude remain in the raw/run manifests.
+- Optimization occurs in the object frame. The world plane is transformed with
+  `n_O = R_WO^T n_W` and `d_O = n_W.dot(t_WO) + d_W`; `d_O` is never multiplied by object scale.
+  Export composes `T_WH = T_WO @ T_OH`, uses `[xyz, qw, qx, qy, qz]`, maps the 22 Shadow joints to
+  Bench `rh_*` order, and emits `spatial_fixed_joint_delta_v2` stages in `pregrasp, grasp, squeeze`
+  order. Pregrasp translates opposite the palm approach axis while the public artifact shape stays
+  unchanged. Mapped joints are clipped to Bench limits; raw Dex values and clip diagnostics remain
+  in the raw/run manifests.
 - Each scene artifact has `robot_pose.shape == [1, 20, 3, 29]` and the existing
   BimanBODex/Bench `scene_path` and `joint_names` fields.
+
+## Table-aware synthesis
+
+The checked-in `dexgraspnet.dgn2k.config.v2` uses an infinite plane for optimization and final Dex
+filtering. The finite 2 x 2 x 0.02 m box in the viewer is visualization-only. Hand collision uses
+deterministic per-link surface coverage plus a palm-fixed conservative box proxy spanning the wrist
+and short forearm region; it does not introduce a complete articulated forearm model or change the
+29-value stage schema.
+
+Initialization samples the upstream inflated convex hull with full roll diversity, rejects anchors
+below the plane and unsafe upward approaches, checks the proxy and complete hand at grasp/pregrasp,
+and applies only a bounded normal-direction lift. It stops after `max_retries` and records per-reason
+counts, attempts, and lift distances. During optimization, `E_tpen` is a smooth-margin per-link
+penetration term. Proposals below `optimization_hard_clearance` are rejected and rolled back before
+accepted-state traces are recorded.
+
+After export clipping and spatial pregrasp construction, every configured interpolation frame from
+pregrasp to grasp to squeeze is rebuilt with the Dex collision hand and proxy in the world frame.
+Any frame below `hard_clearance` is a hard failure for the complete scene artifact; the failure
+manifest records candidate and frame indices. Valid raw v2 outputs retain sampled/exact optimizer
+clearance, all trajectory clearances, stage minima, and initializer diagnostics.
 
 ## Read-only preflight
 
@@ -50,13 +78,16 @@ the exact output path, rerun without `--dry-run` and add both a new `--output-ro
 ```text
 graspdata/<scene_id>_grasp.npy
 raw/<scene_id>.npy
+trace/<scene_id>.npz  # only when trace.enabled=true
 resolved_config.json
 run_manifest.json
 failure_manifest.json
 ```
 
 The manifests record the DexGraspNet commit/dirty state, config, group seeds, timing, input hashes,
-failures, candidate accounting, and output bytes. Before a scene pair is written, the runner checks
+failures, candidate accounting, table/initializer summary statistics, and output bytes. Bench
+validation is explicitly `deferred` in this DexGraspNet-only phase. Before a scene set is written,
+the runner checks
 the raw and Bench-compatible arrays for their exact shape, floating-point dtype, finite values, and
 pose/joint mapping consistency. If any candidate in a scene is invalid, that scene writes neither
 `graspdata` nor `raw`; `failure_manifest.json` records the stage, the affected candidate indices, and
@@ -71,7 +102,7 @@ scene produced a valid artifact and `completed_with_failures` when valid and fai
 ## Accepted optimization trace
 
 The optional `trace` config records post-accept optimizer checkpoints into
-`trace/<scene_id>.npz` using schema `dexgraspnet.dgn2k.trace.v1`. It is disabled by default and does
+`trace/<scene_id>.npz` using schema `dexgraspnet.dgn2k.trace.v2`. It is disabled by default and does
 not change `graspdata` or `raw`:
 
 ```json
@@ -87,10 +118,10 @@ they are not cadence multiples. `accepted_count_cumulative` is per candidate; in
 shown by the viewer is the difference between adjacent saved checkpoints.
 
 For `N` candidates and `C` contact points, the uncompressed array estimate is approximately
-`K * (N * (31*4 + 6*4 + C*8 + 8) + 16)` bytes for `K` checkpoints. With the default 20 candidates
-and four contacts, a 6000-step every-step trace is about 21.6 MiB per scene, while cadence 100 is
-about 0.22 MiB per scene before NPZ compression. Every-step trace is therefore restricted to one
-scene; a formal multi-scene run must use a coarser cadence and remains subject to `max_output_gib`.
+`K * (N * (31*4 + 8*4 + (C+2)*8) + 16)` bytes for `K` checkpoints. The additional fields are
+`E_tpen`, sampled table clearance, and cumulative table hard-rejection count. Every-step trace is
+restricted to one scene; a formal multi-scene run must use a coarser cadence and remains subject to
+`max_output_gib`.
 
 ## Interactive viewer
 
@@ -121,10 +152,12 @@ squeeze. Trace colors are blue current, gray initialization ghost, and green fin
 object, and palm axes can be toggled independently. Red active-contact markers are optimizer
 contact candidates, not physical contact forces.
 
-The viewer uses the existing DexGraspNet Shadow MJCF and meshes on CPU. It does not display a table,
-Bench success, simulator state, force arrows, or reconstructed three-pose data. Asset paths, host,
-port, and output roots are supplied by CLI or `BIMANBODEX_DGN2K_ASSET_ROOT`; no machine-specific
-path is embedded in the implementation.
+The viewer uses the existing DexGraspNet Shadow MJCF and meshes on CPU and displays the collision
+plane as a finite 2 x 2 x 0.02 m box. Diagnostics include `E_tpen`, sampled/stage/trajectory
+clearance, initializer attempts/lift, and cumulative hard rejections. It does not claim Bench
+success, simulator state, force arrows, or reconstructed three-pose data. Asset paths, host, port,
+and output roots are supplied by CLI or `BIMANBODEX_DGN2K_ASSET_ROOT`; no machine-specific path is
+embedded in the implementation.
 
 Run the CPU-only adapter and runner/output contracts with:
 
@@ -132,6 +165,7 @@ Run the CPU-only adapter and runner/output contracts with:
 conda run -n dexgraspnet python -m pytest -q \
   grasp_generation/tests/test_bimanbodex_dgn2k_adapter.py \
   grasp_generation/tests/test_bimanbodex_dgn2k_runner.py \
+  grasp_generation/tests/test_bimanbodex_dgn2k_tabletop.py \
   grasp_generation/tests/test_bimanbodex_dgn2k_visualizer.py
 ```
 

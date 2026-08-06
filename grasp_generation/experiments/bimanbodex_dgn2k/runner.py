@@ -17,10 +17,13 @@ import numpy as np
 from .contracts import (
     BENCH_SHADOW_JOINT_NAMES,
     DEX_SHADOW_JOINT_NAMES,
+    bench_to_dex_joints,
     compose_world_hand_pose,
     dex_to_bench_joints,
+    interpolate_bench_stages,
     make_bench_candidate,
     make_bimanbodex_artifact,
+    quaternion_wxyz_to_matrix,
 )
 from .object_model import DGN2kSceneObjectModel
 from .trace import (
@@ -38,11 +41,12 @@ ENERGY_NAMES = TRACE_ENERGY_NAMES
 class SceneOutputValidationError(ValueError):
     """Report an invalid scene output without dropping denominator metadata."""
 
-    def __init__(self, message, invalid_candidate_indices=()):
+    def __init__(self, message, invalid_candidate_indices=(), diagnostics=None):
         super().__init__(message)
         self.invalid_candidate_indices = tuple(
             int(index) for index in invalid_candidate_indices
         )
+        self.diagnostics = diagnostics
 
 
 def utc_now():
@@ -191,7 +195,7 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
 
     if not isinstance(raw, dict):
         raise SceneOutputValidationError("raw output must be a dictionary")
-    if raw.get("schema_version") != "dexgraspnet.dgn2k.raw.v1":
+    if raw.get("schema_version") != "dexgraspnet.dgn2k.raw.v2":
         raise SceneOutputValidationError("raw output has an unsupported schema_version")
     if raw.get("scene_id") != record.scene_id:
         raise SceneOutputValidationError("raw scene_id does not match the scene record")
@@ -205,6 +209,25 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
     if raw.get("dex_joint_names") != list(DEX_SHADOW_JOINT_NAMES):
         raise SceneOutputValidationError("raw dex_joint_names do not match Dex order")
 
+    table_contract = raw.get("table_contract")
+    if not isinstance(table_contract, dict) or not isinstance(
+        table_contract.get("enabled"), bool
+    ):
+        raise SceneOutputValidationError("raw table_contract is invalid")
+    export_contract = raw.get("export_contract")
+    if not isinstance(export_contract, dict):
+        raise SceneOutputValidationError("raw export_contract must be a dictionary")
+    frames_per_segment = export_contract.get("trajectory_frames_per_segment")
+    if (
+        not isinstance(frames_per_segment, int)
+        or isinstance(frames_per_segment, bool)
+        or frames_per_segment < 2
+    ):
+        raise SceneOutputValidationError(
+            "raw export trajectory_frames_per_segment is invalid"
+        )
+    trajectory_frame_count = 2 * frames_per_segment - 1
+
     array_contracts = {
         "hand_pose_object_wxyz": (candidate_count, 7),
         "initial_hand_pose_object_wxyz": (candidate_count, 7),
@@ -212,6 +235,13 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
         "initial_dex_joint_values": (candidate_count, len(DEX_SHADOW_JOINT_NAMES)),
         "bench_grasp_joint_values": (candidate_count, len(BENCH_SHADOW_JOINT_NAMES)),
         "bench_joint_limit_clip_delta": (candidate_count, len(BENCH_SHADOW_JOINT_NAMES)),
+        "table_plane_world": (4,),
+        "table_plane_object": (4,),
+        "optimizer_min_table_clearance": (candidate_count,),
+        "optimizer_exact_min_table_clearance": (candidate_count,),
+        "trajectory_min_table_clearance": (candidate_count,),
+        "stage_min_table_clearance": (candidate_count, 3),
+        "trajectory_table_clearance": (candidate_count, trajectory_frame_count),
     }
     validated_arrays = {}
     for name, shape in array_contracts.items():
@@ -219,6 +249,44 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
         if array.dtype != np.float32:
             raise SceneOutputValidationError("raw.{} must use float32".format(name))
         validated_arrays[name] = array
+
+    initializer = raw.get("initializer")
+    if not isinstance(initializer, dict):
+        raise SceneOutputValidationError("raw initializer must be a dictionary")
+    attempts = np.asarray(initializer.get("attempts"))
+    if (
+        attempts.shape != (candidate_count,)
+        or attempts.dtype != np.int32
+        or np.any(attempts < 1)
+    ):
+        raise SceneOutputValidationError(
+            "raw initializer attempts must be positive int32"
+        )
+    lift_distance = _require_numeric_array(
+        "raw.initializer.lift_distance",
+        initializer.get("lift_distance"),
+        (candidate_count,),
+    )
+    if lift_distance.dtype != np.float32 or np.any(lift_distance < 0.0):
+        raise SceneOutputValidationError(
+            "raw initializer lift_distance must be non-negative float32"
+        )
+    rejection_counts = initializer.get("rejection_counts")
+    if not isinstance(rejection_counts, dict):
+        raise SceneOutputValidationError(
+            "raw initializer rejection_counts must be a dictionary"
+        )
+    for name, values in rejection_counts.items():
+        values = np.asarray(values)
+        if (
+            not isinstance(name, str)
+            or values.shape != (candidate_count,)
+            or values.dtype != np.int32
+            or np.any(values < 0)
+        ):
+            raise SceneOutputValidationError(
+                "raw initializer rejection count arrays must be non-negative int32"
+            )
 
     energy_terms = raw.get("energy_terms")
     if not isinstance(energy_terms, dict) or set(energy_terms) != set(ENERGY_NAMES):
@@ -235,11 +303,6 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
             )
 
     _require_allclose(
-        "artifact palm pose across stages",
-        robot_pose[0, :, :, :7],
-        np.repeat(robot_pose[0, :, 1:2, :7], 3, axis=1),
-    )
-    _require_allclose(
         "artifact grasp joints versus raw Bench joints",
         robot_pose[0, :, 1, 7:],
         validated_arrays["bench_grasp_joint_values"],
@@ -247,6 +310,7 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
     expected_world_poses = []
     expected_bench_joints = []
     expected_clip_deltas = []
+    expected_candidates = []
     for candidate_index in range(candidate_count):
         expected_world_poses.append(
             compose_world_hand_pose(
@@ -260,6 +324,15 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
         )
         expected_bench_joints.append(expected_bench)
         expected_clip_deltas.append(expected_clip)
+        expected_candidates.append(
+            make_bench_candidate(
+                record.object_pose_wxyz,
+                validated_arrays["hand_pose_object_wxyz"][candidate_index],
+                validated_arrays["dex_joint_values"][candidate_index],
+                delta=float(export_contract["fixed_joint_delta"]),
+                pregrasp_distance=float(export_contract["pregrasp_distance"]),
+            )
+        )
     _require_allclose(
         "artifact grasp palm pose versus T_WH = T_WO @ T_OH",
         robot_pose[0, :, 1, :7],
@@ -275,6 +348,48 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
         validated_arrays["bench_joint_limit_clip_delta"],
         np.asarray(expected_clip_deltas),
     )
+    _require_allclose(
+        "artifact stages versus declared export policy",
+        robot_pose[0],
+        np.asarray(expected_candidates),
+    )
+    if table_contract["enabled"]:
+        if record.table_plane_world is None or record.table_plane_object is None:
+            raise SceneOutputValidationError(
+                "table-enabled raw output has no scene table plane"
+            )
+        _require_allclose(
+            "raw world table plane versus scene",
+            validated_arrays["table_plane_world"],
+            np.asarray(record.table_plane_world, dtype=np.float32),
+            candidate_axis=0,
+        )
+        _require_allclose(
+            "raw object table plane versus scene",
+            validated_arrays["table_plane_object"],
+            np.asarray(record.table_plane_object, dtype=np.float32),
+            candidate_axis=0,
+        )
+        hard_clearance = float(table_contract["hard_clearance"])
+        invalid = np.flatnonzero(
+            validated_arrays["trajectory_min_table_clearance"] < hard_clearance
+        )
+        if invalid.size:
+            raise SceneOutputValidationError(
+                "raw trajectory clearance violates the hard gate",
+                invalid_candidate_indices=invalid,
+            )
+        _require_allclose(
+            "raw trajectory minima versus per-frame clearance",
+            validated_arrays["trajectory_min_table_clearance"],
+            validated_arrays["trajectory_table_clearance"].min(axis=1),
+        )
+        stage_indices = (0, frames_per_segment - 1, trajectory_frame_count - 1)
+        _require_allclose(
+            "raw stage clearance versus per-frame clearance",
+            validated_arrays["stage_min_table_clearance"],
+            validated_arrays["trajectory_table_clearance"][:, list(stage_indices)],
+        )
 
 
 def _scene_failure(record, stage, error, candidate_count):
@@ -288,6 +403,15 @@ def _scene_failure(record, stage, error, candidate_count):
     invalid_indices = getattr(error, "invalid_candidate_indices", ())
     if invalid_indices:
         failure["invalid_candidate_indices"] = list(invalid_indices)
+    diagnostics = getattr(error, "diagnostics", None)
+    if diagnostics is not None:
+        failure["diagnostics"] = diagnostics
+    unresolved_indices = getattr(error, "unresolved_indices", ())
+    if unresolved_indices:
+        failure["unresolved_candidate_indices"] = list(unresolved_indices)
+    rejection_counts = getattr(error, "rejection_counts", None)
+    if rejection_counts:
+        failure["initializer_rejection_counts"] = rejection_counts
     return failure
 
 
@@ -323,6 +447,11 @@ def _config_namespace(config):
     for section in ("optimizer", "initialization"):
         values.update(config[section])
     values["n_contact"] = config["generation"]["n_contact"]
+    values["pregrasp_distance"] = (
+        config["export"].get("pregrasp_distance", 0.0)
+        if _table_config(config)["enabled"]
+        else 0.0
+    )
     return Namespace(**values)
 
 
@@ -347,8 +476,146 @@ def _validate_run_config(config):
         raise ValueError("max_output_gib must be a positive finite number")
     if not np.isfinite(max_output_gib) or max_output_gib <= 0.0:
         raise ValueError("max_output_gib must be a positive finite number")
+    table_config = _table_config(config)
+    _export_config(config)
+    if table_config["enabled"]:
+        initialization = config.get("initialization")
+        optimizer = config.get("optimizer")
+        if not isinstance(initialization, dict) or not isinstance(optimizer, dict):
+            raise ValueError(
+                "table-aware config requires initialization and optimizer dictionaries"
+            )
+        max_retries = initialization.get("max_retries")
+        if (
+            not isinstance(max_retries, int)
+            or isinstance(max_retries, bool)
+            or max_retries < 1
+        ):
+            raise ValueError("initialization.max_retries must be a positive integer")
+        for name in (
+            "minimum_clearance",
+            "max_lift",
+            "max_translation_shift",
+        ):
+            _finite_number(
+                initialization.get(name), "initialization.{}".format(name), 0.0
+            )
+        _finite_number(
+            initialization.get("anchor_min_clearance"),
+            "initialization.anchor_min_clearance",
+        )
+        approach_cos = _finite_number(
+            initialization.get("max_approach_upward_cos"),
+            "initialization.max_approach_upward_cos",
+        )
+        if not -1.0 <= approach_cos <= 1.0:
+            raise ValueError(
+                "initialization.max_approach_upward_cos must be within [-1, 1]"
+            )
+        w_tpen = _finite_number(
+            optimizer.get("w_tpen"), "optimizer.w_tpen", 0.0
+        )
+        if w_tpen <= 0.0:
+            raise ValueError("optimizer.w_tpen must be positive in table mode")
+        if (
+            float(initialization["minimum_clearance"])
+            < table_config["optimization_hard_clearance"]
+        ):
+            raise ValueError(
+                "initialization.minimum_clearance must cover the optimization hard clearance"
+            )
+        if table_config["optimization_hard_clearance"] < table_config["hard_clearance"]:
+            raise ValueError(
+                "optimization hard clearance must cover the export hard clearance"
+            )
     _trace_config(config)
     return candidates_per_scene, max_total_batch_size, float(max_output_gib)
+
+
+def _finite_number(value, label, lower=None, strictly=False):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise ValueError("{} must be a finite number".format(label))
+    value = float(value)
+    if not np.isfinite(value):
+        raise ValueError("{} must be a finite number".format(label))
+    if lower is not None:
+        invalid = value <= lower if strictly else value < lower
+        if invalid:
+            comparison = "greater than" if strictly else "at least"
+            raise ValueError("{} must be {} {}".format(label, comparison, lower))
+    return value
+
+
+def _table_config(config):
+    table = config.get("table", {"enabled": False})
+    if not isinstance(table, dict):
+        raise ValueError("table config must be a dictionary")
+    enabled = table.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("table.enabled must be a boolean")
+    if not enabled:
+        return {"enabled": False}
+    if table.get("geometry") != "infinite_plane":
+        raise ValueError("table.geometry must be infinite_plane")
+    surface_samples = table.get("surface_samples")
+    minimum_samples = table.get("min_surface_points_per_link")
+    if not isinstance(surface_samples, int) or isinstance(surface_samples, bool) or surface_samples < 1:
+        raise ValueError("table.surface_samples must be a positive integer")
+    if not isinstance(minimum_samples, int) or isinstance(minimum_samples, bool) or minimum_samples < 1:
+        raise ValueError("table.min_surface_points_per_link must be a positive integer")
+    proxy = table.get("palm_proxy")
+    if not isinstance(proxy, dict) or proxy.get("type") != "box":
+        raise ValueError("table.palm_proxy must be a box dictionary")
+    center = np.asarray(proxy.get("center"), dtype=np.float64).reshape(-1)
+    half_extents = np.asarray(proxy.get("half_extents"), dtype=np.float64).reshape(-1)
+    if center.shape != (3,) or not np.all(np.isfinite(center)):
+        raise ValueError("table.palm_proxy.center must be a finite 3-vector")
+    if half_extents.shape != (3,) or not np.all(np.isfinite(half_extents)) or np.any(half_extents <= 0.0):
+        raise ValueError("table.palm_proxy.half_extents must be a positive finite 3-vector")
+    return {
+        "enabled": True,
+        "geometry": "infinite_plane",
+        "surface_samples": surface_samples,
+        "min_surface_points_per_link": minimum_samples,
+        "clearance_margin": _finite_number(
+            table.get("clearance_margin"), "table.clearance_margin", 0.0
+        ),
+        "energy_smoothing": _finite_number(
+            table.get("energy_smoothing"), "table.energy_smoothing", 0.0, strictly=True
+        ),
+        "optimization_hard_clearance": _finite_number(
+            table.get("optimization_hard_clearance"),
+            "table.optimization_hard_clearance",
+        ),
+        "hard_clearance": _finite_number(
+            table.get("hard_clearance"), "table.hard_clearance"
+        ),
+        "palm_proxy": {
+            "type": "box",
+            "center": center.tolist(),
+            "half_extents": half_extents.tolist(),
+        },
+    }
+
+
+def _export_config(config):
+    export = config.get("export")
+    if not isinstance(export, dict):
+        raise ValueError("export config must be a dictionary")
+    distance = _finite_number(
+        export.get("pregrasp_distance", 0.0), "export.pregrasp_distance", 0.0
+    )
+    fixed_joint_delta = _finite_number(
+        export.get("fixed_joint_delta"), "export.fixed_joint_delta", 0.0
+    )
+    frames = export.get("trajectory_frames_per_segment", 11)
+    if not isinstance(frames, int) or isinstance(frames, bool) or frames < 2:
+        raise ValueError("export.trajectory_frames_per_segment must be at least two")
+    return {
+        "fixed_joint_delta": fixed_joint_delta,
+        "pregrasp_distance": distance,
+        "trajectory_frames_per_segment": frames,
+    }
 
 
 def _trace_config(config):
@@ -369,11 +636,19 @@ def _load_runtime_dependencies():
 
     from utils.energy import cal_energy
     from utils.hand_model import HandModel
-    from utils.initializations import initialize_convex_hull
+    from utils.initializations import initialize_convex_hull, initialize_table_top
     from utils.optimizer import Annealing
     from utils.rot6d import robust_compute_rotation_matrix_from_ortho6d
 
-    return torch, HandModel, initialize_convex_hull, cal_energy, Annealing, robust_compute_rotation_matrix_from_ortho6d
+    return (
+        torch,
+        HandModel,
+        initialize_convex_hull,
+        initialize_table_top,
+        cal_energy,
+        Annealing,
+        robust_compute_rotation_matrix_from_ortho6d,
+    )
 
 
 def validate_runtime_dependencies(device):
@@ -424,13 +699,20 @@ def _optimize_hand_model(
     weights,
     n_iter,
     trace_config,
+    optimization_hard_clearance,
     torch,
 ):
     """Run annealing and optionally capture post-accept checkpoints."""
     energy_values = list(cal_energy(hand_model, object_model, verbose=True, **weights))
     energy_values[0].sum().backward(retain_graph=True)
+    table_min_clearance = hand_model.last_table_sampled_min_clearance.detach().clone()
     recorder = None
     accepted_count = None
+    table_rejected_count = torch.zeros(
+        hand_model.hand_pose.shape[0],
+        dtype=torch.long,
+        device=hand_model.hand_pose.device,
+    )
     if trace_config["enabled"]:
         recorder = OptimizationTraceRecorder(n_iter, trace_config["cadence"])
         accepted_count = torch.zeros(
@@ -446,6 +728,8 @@ def _optimize_hand_model(
             optimizer.starting_temperature,
             optimizer.step_size,
             accepted_count,
+            table_min_clearance,
+            table_rejected_count,
         )
 
     for step in range(1, n_iter + 1):
@@ -453,12 +737,18 @@ def _optimize_hand_model(
         optimizer.zero_grad()
         new_values = list(cal_energy(hand_model, object_model, verbose=True, **weights))
         new_values[0].sum().backward(retain_graph=True)
+        new_table_min_clearance = (
+            hand_model.last_table_sampled_min_clearance.detach().clone()
+        )
+        force_reject = new_table_min_clearance < float(optimization_hard_clearance)
         with torch.no_grad():
             accept, temperature = optimizer.accept_step(
-                energy_values[0], new_values[0]
+                energy_values[0], new_values[0], force_reject=force_reject
             )
             for current, new in zip(energy_values, new_values):
                 current[accept] = new[accept]
+            table_min_clearance[accept] = new_table_min_clearance[accept]
+            table_rejected_count += force_reject.to(dtype=torch.long)
             if recorder is not None:
                 accepted_count += accept.to(dtype=torch.long)
                 recorder.record(
@@ -469,8 +759,83 @@ def _optimize_hand_model(
                     temperature,
                     current_step_size,
                     accepted_count,
+                    table_min_clearance,
+                    table_rejected_count,
                 )
-    return energy_values, recorder.finalize() if recorder is not None else None
+    return (
+        energy_values,
+        table_min_clearance,
+        recorder.finalize() if recorder is not None else None,
+    )
+
+
+def _trajectory_table_clearance(
+    hand_model,
+    candidates,
+    table_plane_world,
+    frames_per_segment,
+    hard_clearance,
+    torch,
+):
+    """Evaluate every exported interpolation frame against the hard plane."""
+    trajectories = []
+    stage_indices = None
+    for candidate in candidates:
+        frames, current_stage_indices = interpolate_bench_stages(
+            candidate, frames_per_segment=frames_per_segment
+        )
+        if stage_indices is None:
+            stage_indices = current_stage_indices
+        trajectories.append(frames)
+    trajectories = np.asarray(trajectories, dtype=np.float64)
+    candidate_count, frame_count, _ = trajectories.shape
+    hand_poses = []
+    for frame in trajectories.reshape(-1, trajectories.shape[-1]):
+        rotation = quaternion_wxyz_to_matrix(frame[3:7])
+        rot6d = np.concatenate((rotation[:, 0], rotation[:, 1]))
+        hand_poses.append(
+            np.concatenate((frame[:3], rot6d, bench_to_dex_joints(frame[7:])))
+        )
+    hand_pose_tensor = torch.tensor(
+        np.asarray(hand_poses), dtype=torch.float, device=hand_model.device
+    )
+    plane_tensor = torch.tensor(
+        np.repeat(
+            np.asarray(table_plane_world, dtype=np.float64)[None],
+            candidate_count * frame_count,
+            axis=0,
+        ),
+        dtype=torch.float,
+        device=hand_model.device,
+    )
+    with torch.no_grad():
+        hand_model.set_parameters(hand_pose_tensor)
+        clearances = hand_model.table_min_clearance(plane_tensor)
+    clearances = clearances.detach().cpu().numpy().reshape(candidate_count, frame_count)
+    trajectory_min = clearances.min(axis=1)
+    stage_min = clearances[:, list(stage_indices)]
+    invalid = np.flatnonzero(trajectory_min < float(hard_clearance))
+    if invalid.size:
+        violating_frames = {
+            str(int(index)): np.flatnonzero(
+                clearances[index] < float(hard_clearance)
+            ).astype(int).tolist()
+            for index in invalid
+        }
+        raise SceneOutputValidationError(
+            "exported hand trajectory violates the table hard-clearance gate for "
+            "candidate indices {}".format(invalid.astype(int).tolist()),
+            invalid_candidate_indices=invalid,
+            diagnostics={
+                "hard_clearance": float(hard_clearance),
+                "trajectory_min_clearance": {
+                    str(int(index)): float(trajectory_min[index]) for index in invalid
+                },
+                "violating_frame_indices": violating_frames,
+                "trajectory_frame_count": int(frame_count),
+            },
+        )
+    return trajectory_min, stage_min, clearances
 
 
 def synthesize_group(scene_records, config, device, group_seed, generation_root):
@@ -487,7 +852,15 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
         Per-scene candidate artifacts and raw optimization arrays.
     """
     dependencies = _load_runtime_dependencies()
-    torch, HandModel, initialize_convex_hull, cal_energy, Annealing, rotation_from_6d = dependencies
+    (
+        torch,
+        HandModel,
+        initialize_convex_hull,
+        initialize_table_top,
+        cal_energy,
+        Annealing,
+        rotation_from_6d,
+    ) = dependencies
 
     np.random.seed(group_seed)
     random.seed(group_seed)
@@ -499,13 +872,31 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
     if torch_device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but torch.cuda.is_available() is false")
 
-    hand_model = HandModel(
-        mjcf_path=str(generation_root / "mjcf" / "shadow_hand_wrist_free.xml"),
-        mesh_path=str(generation_root / "mjcf" / "meshes"),
-        contact_points_path=str(generation_root / "mjcf" / "contact_points.json"),
-        penetration_points_path=str(generation_root / "mjcf" / "penetration_points.json"),
-        device=torch_device,
-    )
+    table_config = _table_config(config)
+    export_config = _export_config(config)
+    palm_proxy = table_config.get("palm_proxy") if table_config["enabled"] else None
+    if palm_proxy is not None:
+        palm_proxy = {
+            "center": palm_proxy["center"],
+            "half_extents": palm_proxy["half_extents"],
+        }
+    previous_directory = Path.cwd()
+    try:
+        os.chdir(str(generation_root))
+        hand_model = HandModel(
+            mjcf_path="mjcf/shadow_hand_wrist_free.xml",
+            mesh_path="mjcf/meshes",
+            contact_points_path="mjcf/contact_points.json",
+            penetration_points_path="mjcf/penetration_points.json",
+            n_surface_points=table_config.get("surface_samples", 0),
+            min_surface_points_per_link=table_config.get(
+                "min_surface_points_per_link", 0
+            ),
+            palm_proxy=palm_proxy,
+            device=torch_device,
+        )
+    finally:
+        os.chdir(str(previous_directory))
     generation = config["generation"]
     object_model = DGN2kSceneObjectModel(
         scene_records=scene_records,
@@ -515,7 +906,33 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
     )
     object_model.initialize()
     arguments = _config_namespace(config)
-    initialize_convex_hull(hand_model, object_model, arguments)
+    if table_config["enabled"]:
+        missing_table = [
+            record.scene_id
+            for record in scene_records
+            if record.table_plane_object is None or record.table_plane_world is None
+        ]
+        if missing_table:
+            raise ValueError(
+                "table-aware synthesis requires a validated plane for every scene: {}".format(
+                    missing_table[:5]
+                )
+            )
+        initialization_diagnostics = initialize_table_top(
+            hand_model, object_model, arguments
+        )
+    else:
+        initialize_convex_hull(hand_model, object_model, arguments)
+        total_batch_size = len(scene_records) * generation["candidates_per_scene"]
+        initialization_diagnostics = {
+            "attempts": torch.ones(
+                total_batch_size, dtype=torch.long, device=torch_device
+            ),
+            "lift_distance": torch.zeros(
+                total_batch_size, dtype=torch.float, device=torch_device
+            ),
+            "rejection_counts": {},
+        }
     initial_hand_pose = hand_model.hand_pose.detach().clone()
 
     optimizer_config = config["optimizer"]
@@ -535,9 +952,16 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
         "w_pen": optimizer_config["w_pen"],
         "w_spen": optimizer_config["w_spen"],
         "w_joints": optimizer_config["w_joints"],
+        "w_tpen": optimizer_config.get("w_tpen", 0.0),
+        "table_plane_parameters": (
+            object_model.table_plane_object_tensor if table_config["enabled"] else None
+        ),
+        "table_clearance_margin": table_config.get("clearance_margin", 0.0),
+        "table_smoothing": table_config.get("energy_smoothing", 0.002),
+        "include_table_term": True,
     }
     trace_config = _trace_config(config)
-    energy_values, group_trace = _optimize_hand_model(
+    energy_values, optimizer_table_clearance, group_trace = _optimize_hand_model(
         hand_model,
         object_model,
         optimizer,
@@ -545,6 +969,7 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
         weights,
         optimizer_config["n_iter"],
         trace_config,
+        table_config.get("optimization_hard_clearance", -1.0),
         torch,
     )
 
@@ -554,6 +979,34 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
     final_pose_numpy = final_pose.detach().cpu().numpy()
     initial_pose_numpy = initial_hand_pose.detach().cpu().numpy()
     energies_numpy = [value.detach().cpu().numpy() for value in energy_values]
+    optimizer_table_clearance_numpy = (
+        optimizer_table_clearance.detach().cpu().numpy()
+    )
+    if table_config["enabled"]:
+        with torch.no_grad():
+            hand_model.set_parameters(final_pose)
+            optimizer_exact_clearance_numpy = (
+                hand_model.table_min_clearance(
+                    object_model.table_plane_object_tensor
+                )
+                .detach()
+                .cpu()
+                .numpy()
+            )
+    else:
+        optimizer_exact_clearance_numpy = np.zeros_like(
+            optimizer_table_clearance_numpy
+        )
+    initialization_attempts = (
+        initialization_diagnostics["attempts"].detach().cpu().numpy()
+    )
+    initialization_lift = (
+        initialization_diagnostics["lift_distance"].detach().cpu().numpy()
+    )
+    initialization_rejections = {
+        name: values.detach().cpu().numpy()
+        for name, values in initialization_diagnostics["rejection_counts"].items()
+    }
 
     results = []
     failures = []
@@ -608,6 +1061,11 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
                     final_object_pose,
                     final_pose_numpy[candidate_index, 9:],
                     delta=config["export"]["fixed_joint_delta"],
+                    pregrasp_distance=(
+                        export_config["pregrasp_distance"]
+                        if table_config["enabled"]
+                        else 0.0
+                    ),
                     return_metadata=True,
                 )
                 candidates.append(candidate)
@@ -617,8 +1075,28 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
                 bench_joint_limit_clip_delta.append(
                     export_metadata["bench_joint_limit_clip_delta"]
                 )
+            if table_config["enabled"]:
+                (
+                    trajectory_min_clearance,
+                    stage_min_clearance,
+                    trajectory_clearance,
+                ) = _trajectory_table_clearance(
+                    hand_model,
+                    candidates,
+                    record.table_plane_world,
+                    export_config["trajectory_frames_per_segment"],
+                    table_config["hard_clearance"],
+                    torch,
+                )
+            else:
+                frame_count = 2 * export_config["trajectory_frames_per_segment"] - 1
+                trajectory_min_clearance = np.zeros(batch_size, dtype=np.float32)
+                stage_min_clearance = np.zeros((batch_size, 3), dtype=np.float32)
+                trajectory_clearance = np.zeros(
+                    (batch_size, frame_count), dtype=np.float32
+                )
             raw = {
-                "schema_version": "dexgraspnet.dgn2k.raw.v1",
+                "schema_version": "dexgraspnet.dgn2k.raw.v2",
                 "scene_id": record.scene_id,
                 "scale": record.scale,
                 "dex_joint_names": list(DEX_SHADOW_JOINT_NAMES),
@@ -639,6 +1117,67 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
                 "energy_terms": {
                     name: values[start:end].astype(np.float32)
                     for name, values in zip(ENERGY_NAMES, energies_numpy)
+                },
+                "table_contract": {
+                    "enabled": table_config["enabled"],
+                    "geometry": table_config.get("geometry", "disabled"),
+                    "clearance_margin": table_config.get("clearance_margin", 0.0),
+                    "optimization_hard_clearance": table_config.get(
+                        "optimization_hard_clearance", -1.0
+                    ),
+                    "hard_clearance": table_config.get("hard_clearance", -1.0),
+                    "palm_proxy": table_config.get("palm_proxy"),
+                },
+                "table_plane_world": np.asarray(
+                    record.table_plane_world
+                    if record.table_plane_world is not None
+                    else np.zeros(4),
+                    dtype=np.float32,
+                ),
+                "table_plane_object": np.asarray(
+                    record.table_plane_object
+                    if record.table_plane_object is not None
+                    else np.zeros(4),
+                    dtype=np.float32,
+                ),
+                "optimizer_min_table_clearance": optimizer_table_clearance_numpy[
+                    start:end
+                ].astype(np.float32),
+                "optimizer_exact_min_table_clearance": optimizer_exact_clearance_numpy[
+                    start:end
+                ].astype(np.float32),
+                "trajectory_min_table_clearance": np.asarray(
+                    trajectory_min_clearance, dtype=np.float32
+                ),
+                "stage_min_table_clearance": np.asarray(
+                    stage_min_clearance, dtype=np.float32
+                ),
+                "trajectory_table_clearance": np.asarray(
+                    trajectory_clearance, dtype=np.float32
+                ),
+                "initializer": {
+                    "attempts": initialization_attempts[start:end].astype(np.int32),
+                    "lift_distance": initialization_lift[start:end].astype(np.float32),
+                    "rejection_counts": {
+                        name: values[start:end].astype(np.int32)
+                        for name, values in initialization_rejections.items()
+                    },
+                },
+                "export_contract": {
+                    "policy": (
+                        "spatial_fixed_joint_delta_v2"
+                        if table_config["enabled"]
+                        else "fixed_joint_delta_v1"
+                    ),
+                    "fixed_joint_delta": float(config["export"]["fixed_joint_delta"]),
+                    "pregrasp_distance": (
+                        export_config["pregrasp_distance"]
+                        if table_config["enabled"]
+                        else 0.0
+                    ),
+                    "trajectory_frames_per_segment": export_config[
+                        "trajectory_frames_per_segment"
+                    ],
                 },
             }
             artifact = make_bimanbodex_artifact(candidates, record.stored_scene_path)
@@ -703,7 +1242,7 @@ def run_generation(indexed_scene_records, config, output_root, device, allow_dir
     output_root.mkdir(parents=True)
     _atomic_json(output_root / "resolved_config.json", config)
     manifest = {
-        "schema_version": "dexgraspnet.dgn2k.run.v1",
+        "schema_version": "dexgraspnet.dgn2k.run.v2",
         "status": "running",
         "started_at": utc_now(),
         "finished_at": None,
@@ -719,6 +1258,14 @@ def run_generation(indexed_scene_records, config, output_root, device, allow_dir
             "joint_limit_clipped_value_count": 0,
             "max_joint_limit_clip_abs_rad": 0.0,
         },
+        "table_statistics": {
+            "min_optimizer_sampled_clearance_m": None,
+            "min_optimizer_exact_clearance_m": None,
+            "min_export_trajectory_clearance_m": None,
+            "initializer_retry_count": 0,
+            "initializer_lifted_candidate_count": 0,
+            "max_initializer_lift_m": 0.0,
+        },
         "completed_scenes": [],
         "groups": [],
         "failures": [],
@@ -727,6 +1274,11 @@ def run_generation(indexed_scene_records, config, output_root, device, allow_dir
             "enabled": trace_config["enabled"],
             "cadence": trace_config["cadence"],
             "estimated_uncompressed_bytes": estimated_trace_bytes,
+        },
+        "table": _table_config(config),
+        "bench_validation": {
+            "status": "deferred",
+            "reason": "BimanDexGraspBench is outside the approved Issue #3 phase",
         },
     }
     _atomic_json(output_root / "run_manifest.json", manifest)
@@ -843,6 +1395,42 @@ def run_generation(indexed_scene_records, config, output_root, device, allow_dir
                         manifest["export_statistics"]["max_joint_limit_clip_abs_rad"],
                         float(np.max(np.abs(clip_delta))),
                     )
+                table_statistics = manifest["table_statistics"]
+                for field, raw_name in (
+                    (
+                        "min_optimizer_sampled_clearance_m",
+                        "optimizer_min_table_clearance",
+                    ),
+                    (
+                        "min_optimizer_exact_clearance_m",
+                        "optimizer_exact_min_table_clearance",
+                    ),
+                    (
+                        "min_export_trajectory_clearance_m",
+                        "trajectory_min_table_clearance",
+                    ),
+                ):
+                    values = np.asarray(raw[raw_name])
+                    current = float(values.min()) if values.size else None
+                    if current is not None:
+                        previous = table_statistics[field]
+                        table_statistics[field] = (
+                            current if previous is None else min(previous, current)
+                        )
+                initializer = raw["initializer"]
+                attempts = np.asarray(initializer["attempts"])
+                lifts = np.asarray(initializer["lift_distance"])
+                table_statistics["initializer_retry_count"] += int(
+                    np.maximum(attempts - 1, 0).sum()
+                )
+                table_statistics["initializer_lifted_candidate_count"] += int(
+                    np.count_nonzero(lifts > 0.0)
+                )
+                if lifts.size:
+                    table_statistics["max_initializer_lift_m"] = max(
+                        table_statistics["max_initializer_lift_m"],
+                        float(np.max(lifts)),
+                    )
                 group_completed_count += 1
         except Exception as error:
             completed_ids = {
@@ -891,7 +1479,7 @@ def run_generation(indexed_scene_records, config, output_root, device, allow_dir
 
 def _failure_manifest(failures):
     return {
-        "schema_version": "dexgraspnet.dgn2k.failures.v1",
+        "schema_version": "dexgraspnet.dgn2k.failures.v2",
         "updated_at": utc_now(),
         "failure_count": len(failures),
         "failed_candidate_count": sum(

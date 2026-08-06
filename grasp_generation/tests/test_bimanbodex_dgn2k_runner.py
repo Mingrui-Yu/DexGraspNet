@@ -43,6 +43,11 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
                 "seed": 7,
             },
             "output": {"max_output_gib": 1.0},
+            "export": {
+                "fixed_joint_delta": 0.1,
+                "pregrasp_distance": 0.0,
+                "trajectory_frames_per_segment": 3,
+            },
         }
 
     def tearDown(self):
@@ -61,6 +66,8 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
             object_pose_wxyz=np.array(
                 [0.25, -0.5, 0.75, 1.0, 0.0, 0.0, 0.0], dtype=np.float64
             ),
+            table_plane_world=np.array([0.0, 0.0, 1.0, 0.0]),
+            table_plane_object=np.array([0.0, 0.0, 1.0, 0.75]),
             scene_sha256="1" * 64,
             mesh_sha256="2" * 64,
         )
@@ -91,7 +98,7 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
 
         artifact = make_bimanbodex_artifact(candidates, record.stored_scene_path)
         raw = {
-            "schema_version": "dexgraspnet.dgn2k.raw.v1",
+            "schema_version": "dexgraspnet.dgn2k.raw.v2",
             "scene_id": record.scene_id,
             "scale": record.scale,
             "dex_joint_names": list(DEX_SHADOW_JOINT_NAMES),
@@ -104,6 +111,42 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
             "energy_terms": {
                 name: np.arange(self.candidate_count, dtype=np.float32)
                 for name in runner.ENERGY_NAMES
+            },
+            "table_contract": {
+                "enabled": False,
+                "geometry": "disabled",
+                "clearance_margin": 0.0,
+                "optimization_hard_clearance": -1.0,
+                "hard_clearance": -1.0,
+                "palm_proxy": None,
+            },
+            "table_plane_world": record.table_plane_world.astype(np.float32),
+            "table_plane_object": record.table_plane_object.astype(np.float32),
+            "optimizer_min_table_clearance": np.zeros(
+                self.candidate_count, dtype=np.float32
+            ),
+            "optimizer_exact_min_table_clearance": np.zeros(
+                self.candidate_count, dtype=np.float32
+            ),
+            "trajectory_min_table_clearance": np.zeros(
+                self.candidate_count, dtype=np.float32
+            ),
+            "stage_min_table_clearance": np.zeros(
+                (self.candidate_count, 3), dtype=np.float32
+            ),
+            "trajectory_table_clearance": np.zeros(
+                (self.candidate_count, 5), dtype=np.float32
+            ),
+            "initializer": {
+                "attempts": np.ones(self.candidate_count, dtype=np.int32),
+                "lift_distance": np.zeros(self.candidate_count, dtype=np.float32),
+                "rejection_counts": {},
+            },
+            "export_contract": {
+                "policy": "fixed_joint_delta_v1",
+                "fixed_joint_delta": 0.1,
+                "pregrasp_distance": 0.0,
+                "trajectory_frames_per_segment": 3,
             },
         }
         return artifact, raw
@@ -284,6 +327,7 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
                 pose[:, 7] = 1.0
                 self.hand_pose = pose.requires_grad_(True)
                 self.contact_point_indices = torch.zeros((2, 4), dtype=torch.long)
+                self.last_table_sampled_min_clearance = torch.zeros(2)
 
         class FakeOptimizer:
             def __init__(self, hand_model):
@@ -306,9 +350,11 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
                 if self.hand_model.hand_pose.grad is not None:
                     self.hand_model.hand_pose.grad.zero_()
 
-            def accept_step(self, energy, new_energy):
+            def accept_step(self, energy, new_energy, force_reject=None):
                 del energy, new_energy
                 accept = torch.tensor([True, False])
+                if force_reject is not None:
+                    accept = accept & (~force_reject)
                 reject = ~accept
                 self.hand_model.hand_pose[reject] = self.old_pose[reject]
                 self.hand_model.contact_point_indices[reject] = self.old_contacts[reject]
@@ -317,11 +363,14 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
         def fake_energy(hand_model, object_model, verbose=True, **weights):
             del object_model, verbose, weights
             total = hand_model.hand_pose[:, 0].square()
-            return (total,) + tuple(total * float(index) for index in range(1, 6))
+            hand_model.last_table_sampled_min_clearance = (
+                hand_model.hand_pose[:, 0].detach().clone()
+            )
+            return (total,) + tuple(total * float(index) for index in range(1, 7))
 
         hand_model = FakeHandModel()
         optimizer = FakeOptimizer(hand_model)
-        energies, trace = runner._optimize_hand_model(
+        energies, table_clearance, trace = runner._optimize_hand_model(
             hand_model,
             object(),
             optimizer,
@@ -329,6 +378,7 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
             {},
             1,
             {"enabled": True, "cadence": 1},
+            -1.0,
             torch,
         )
         validate_trace(trace, candidate_count=2, n_contact=4, expected_n_iter=1)
@@ -341,6 +391,8 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
             trace["accepted_count_cumulative"][-1], [1, 0]
         )
         np.testing.assert_allclose(energies[0].detach().cpu().numpy(), [1.0, 0.0])
+        np.testing.assert_allclose(table_clearance.detach().cpu().numpy(), [1.0, 0.0])
+        np.testing.assert_allclose(trace["table_min_clearance"][-1], [1.0, 0.0])
 
     def test_trace_config_rejects_every_step_for_multiple_scenes(self):
         config = copy.deepcopy(self.config)
@@ -372,6 +424,14 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
                 runner.run_generation([], invalid_config, output_root, "cuda:0")
         git_state.assert_not_called()
         self.assertFalse(output_root.exists())
+
+    def test_table_config_rejects_inverted_hard_clearance_contract(self):
+        config_path = GENERATION_ROOT / "configs" / "bimanbodex_dgn2k_default.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["table"]["optimization_hard_clearance"] = -0.001
+        config["table"]["hard_clearance"] = 0.0
+        with self.assertRaisesRegex(ValueError, "must cover the export"):
+            runner._validate_run_config(config)
 
 
 if __name__ == "__main__":

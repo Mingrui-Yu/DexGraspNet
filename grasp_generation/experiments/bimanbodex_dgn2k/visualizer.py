@@ -95,6 +95,7 @@ class SceneGeometry:
     """GUI-independent world geometry and diagnostics for one selection."""
 
     object_mesh: MeshGeometry
+    table_mesh: object
     hands: tuple
     contact_points: np.ndarray
     object_pose_wxyz: np.ndarray
@@ -336,6 +337,40 @@ def build_object_mesh(record):
     )
 
 
+def build_table_mesh(record, side_length=2.0, thickness=0.02):
+    """Build a finite visualization box whose top is the collision plane."""
+    if record.table_plane_world is None:
+        return None
+    plane = np.asarray(record.table_plane_world, dtype=np.float64)
+    normal = plane[:3]
+    origin = -plane[3] * normal
+    reference = np.array([1.0, 0.0, 0.0])
+    if abs(np.dot(reference, normal)) > 0.9:
+        reference = np.array([0.0, 1.0, 0.0])
+    tangent = np.cross(normal, reference)
+    tangent /= np.linalg.norm(tangent)
+    bitangent = np.cross(normal, tangent)
+    half = float(side_length) / 2.0
+    top = np.asarray(
+        [
+            origin - half * tangent - half * bitangent,
+            origin + half * tangent - half * bitangent,
+            origin + half * tangent + half * bitangent,
+            origin - half * tangent + half * bitangent,
+        ]
+    )
+    vertices = np.concatenate((top, top - float(thickness) * normal), axis=0)
+    faces = np.asarray(
+        [
+            [0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6],
+            [0, 4, 5], [0, 5, 1], [1, 5, 6], [1, 6, 2],
+            [2, 6, 7], [2, 7, 3], [3, 7, 4], [3, 4, 0],
+        ],
+        dtype=np.int32,
+    )
+    return MeshGeometry(vertices.astype(np.float32), faces)
+
+
 def _candidate_index(loaded, candidate_index):
     candidate_index = int(candidate_index)
     if not 0 <= candidate_index < loaded.candidate_count:
@@ -372,20 +407,41 @@ def prepare_three_pose_scene(
                 )
             )
     active_index = STAGE_NAMES.index(stage)
+    diagnostics = {
+        "mode": "three_poses",
+        "scene_id": loaded.entry.scene_id,
+        "scale": loaded.entry.scale,
+        "candidate_index": candidate_index,
+        "stage": stage,
+        "overlay": bool(overlay),
+    }
+    if loaded.raw.get("schema_version") == "dexgraspnet.dgn2k.raw.v2":
+        diagnostics.update(
+            {
+                "stage_min_table_clearance": float(
+                    loaded.raw["stage_min_table_clearance"][
+                        candidate_index, active_index
+                    ]
+                ),
+                "trajectory_min_table_clearance": float(
+                    loaded.raw["trajectory_min_table_clearance"][candidate_index]
+                ),
+                "initializer_attempts": int(
+                    loaded.raw["initializer"]["attempts"][candidate_index]
+                ),
+                "initializer_lift_distance": float(
+                    loaded.raw["initializer"]["lift_distance"][candidate_index]
+                ),
+            }
+        )
     return SceneGeometry(
         object_mesh=build_object_mesh(loaded.entry.record),
+        table_mesh=build_table_mesh(loaded.entry.record),
         hands=tuple(hands),
         contact_points=np.empty((0, 3), dtype=np.float32),
         object_pose_wxyz=loaded.entry.record.object_pose_wxyz.copy(),
         palm_pose_wxyz=robot_pose[active_index, :7].astype(np.float64),
-        diagnostics={
-            "mode": "three_poses",
-            "scene_id": loaded.entry.scene_id,
-            "scale": loaded.entry.scale,
-            "candidate_index": candidate_index,
-            "stage": stage,
-            "overlay": bool(overlay),
-        },
+        diagnostics=diagnostics,
     )
 
 
@@ -482,12 +538,21 @@ def prepare_trace_scene(
         "accepted_count_cumulative": accepted,
         "accepted_since_previous_checkpoint": accepted - previous_accepted,
     }
-    for name in ("energy", "E_fc", "E_dis", "E_pen", "E_spen", "E_joints"):
+    for name in ("energy", "E_fc", "E_dis", "E_pen", "E_spen", "E_joints", "E_tpen"):
         diagnostics[name] = float(
             loaded.trace[name][checkpoint_index, candidate_index]
         )
+    diagnostics["table_min_clearance"] = float(
+        loaded.trace["table_min_clearance"][checkpoint_index, candidate_index]
+    )
+    diagnostics["table_rejected_count_cumulative"] = int(
+        loaded.trace["table_rejected_count_cumulative"][
+            checkpoint_index, candidate_index
+        ]
+    )
     return SceneGeometry(
         object_mesh=build_object_mesh(loaded.entry.record),
+        table_mesh=build_table_mesh(loaded.entry.record),
         hands=tuple(hands),
         contact_points=contact_points,
         object_pose_wxyz=loaded.entry.record.object_pose_wxyz.copy(),
@@ -569,6 +634,19 @@ class DGN2kViserApp:
                     "Legend: pregrasp **blue**, grasp **green**, squeeze **orange**.",
                 ]
             )
+            if "stage_min_table_clearance" in values:
+                lines.extend(
+                    [
+                        "- Stage / trajectory table clearance: `{:.7g}` / `{:.7g}` m".format(
+                            values["stage_min_table_clearance"],
+                            values["trajectory_min_table_clearance"],
+                        ),
+                        "- Initializer attempts / lift: `{}` / `{:.7g}` m".format(
+                            values["initializer_attempts"],
+                            values["initializer_lift_distance"],
+                        ),
+                    ]
+                )
         else:
             lines.extend(
                 [
@@ -588,10 +666,17 @@ class DGN2kViserApp:
                     "| --- | ---: |",
                 ]
             )
-            for name in ("energy", "E_fc", "E_dis", "E_pen", "E_spen", "E_joints"):
+            for name in ("energy", "E_fc", "E_dis", "E_pen", "E_spen", "E_joints", "E_tpen"):
                 lines.append("| `{}` | `{:.7g}` |".format(name, values[name]))
             lines.extend(
                 [
+                    "",
+                    "- Sampled table clearance: `{:.7g}` m".format(
+                        values["table_min_clearance"]
+                    ),
+                    "- Table hard rejections cumulative: `{}`".format(
+                        values["table_rejected_count_cumulative"]
+                    ),
                     "",
                     "Legend: current **blue**, initial ghost **gray**, final ghost **green**.",
                     "Active contact markers are optimizer contact candidates, not forces.",
@@ -724,6 +809,17 @@ class DGN2kViserApp:
                         side="double",
                     )
                 )
+                if geometry.table_mesh is not None:
+                    self.handles.append(
+                        server.scene.add_mesh_simple(
+                            "/scene/table",
+                            vertices=geometry.table_mesh.vertices,
+                            faces=geometry.table_mesh.faces,
+                            color=(95, 105, 115),
+                            opacity=0.55,
+                            side="double",
+                        )
+                    )
                 for index, hand in enumerate(geometry.hands):
                     self.handles.append(
                         server.scene.add_mesh_simple(

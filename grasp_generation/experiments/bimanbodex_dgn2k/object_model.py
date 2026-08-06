@@ -24,6 +24,7 @@ class DGN2kSceneObjectModel(object):
         self.object_mesh_list = []
         self.object_face_verts_list = []
         self.surface_points_tensor = None
+        self.table_plane_object_tensor = None
 
     def initialize(self):
         """Load each exact simplified.obj and replicate its scene scale."""
@@ -35,6 +36,7 @@ class DGN2kSceneObjectModel(object):
 
         scales = []
         surface_points = []
+        table_planes = []
         for record in self.scene_records:
             scales.append(
                 torch.full(
@@ -44,6 +46,14 @@ class DGN2kSceneObjectModel(object):
                     device=self.device,
                 )
             )
+            if record.table_plane_object is not None:
+                table_planes.append(
+                    torch.tensor(
+                        record.table_plane_object,
+                        dtype=torch.float,
+                        device=self.device,
+                    ).repeat(self.batch_size_each, 1)
+                )
             mesh = tm.load(str(record.mesh_path), force="mesh", process=False)
             if mesh.vertices.shape[0] == 0 or mesh.faces.shape[0] == 0:
                 raise ValueError("mesh is empty: {}".format(record.mesh_path))
@@ -63,6 +73,10 @@ class DGN2kSceneObjectModel(object):
             self.surface_points_tensor = torch.stack(surface_points, dim=0).repeat_interleave(
                 self.batch_size_each, dim=0
             )
+        if table_planes:
+            if len(table_planes) != len(self.scene_records):
+                raise ValueError("table plane must be present for every scene or none")
+            self.table_plane_object_tensor = torch.cat(table_planes, dim=0)
 
     def cal_distance(self, x, with_closest_points=False):
         """Calculate signed distances using the upstream ObjectModel contract."""

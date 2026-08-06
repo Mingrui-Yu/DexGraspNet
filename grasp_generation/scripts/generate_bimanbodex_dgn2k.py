@@ -19,7 +19,10 @@ from experiments.bimanbodex_dgn2k.contracts import (  # noqa: E402
     is_official_scale,
     load_scene_record,
 )
-from experiments.bimanbodex_dgn2k.runner import run_generation  # noqa: E402
+from experiments.bimanbodex_dgn2k.runner import (  # noqa: E402
+    _validate_run_config,
+    run_generation,
+)
 
 
 DEFAULT_CONFIG = GENERATION_ROOT / "configs" / "bimanbodex_dgn2k_default.json"
@@ -61,7 +64,7 @@ def load_config(path):
     """Load the checked-in JSON configuration."""
     with Path(path).open("r", encoding="utf-8") as stream:
         config = json.load(stream)
-    if config.get("schema_version") != "dexgraspnet.dgn2k.config.v1":
+    if config.get("schema_version") != "dexgraspnet.dgn2k.config.v2":
         raise ValueError("unsupported config schema_version")
     return config
 
@@ -83,6 +86,7 @@ def main():
         for path in scene_paths
     ]
     config = copy.deepcopy(load_config(args.config))
+    _validate_run_config(config)
     full_lower, full_upper = config["scale_contract"]["full_range"]
     outside_full_range = [
         record.scene_id for record in records

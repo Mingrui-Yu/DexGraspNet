@@ -88,7 +88,12 @@ class DGN2kVisualizerTest(unittest.TestCase):
                     "file_path": "../../../processed_data/object_001/mesh/simplified.obj",
                     "scale": np.array([0.5, 0.5, 0.5]),
                     "pose": np.array([1.0, 2.0, 3.0, 1.0, 0.0, 0.0, 0.0]),
-                }
+                },
+                "table": {
+                    "type": "plane",
+                    "pose": np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+                    "size": np.array([0.0, 0.0, 1.0]),
+                },
             },
         }
         np.save(str(self.scene_path), scene, allow_pickle=True)
@@ -131,7 +136,7 @@ class DGN2kVisualizerTest(unittest.TestCase):
             for offset, name in enumerate(ENERGY_NAMES)
         }
         raw = {
-            "schema_version": "dexgraspnet.dgn2k.raw.v1",
+            "schema_version": "dexgraspnet.dgn2k.raw.v2",
             "scene_id": self.scene_id,
             "scale": self.record.scale,
             "dex_joint_names": list(DEX_SHADOW_JOINT_NAMES),
@@ -144,6 +149,42 @@ class DGN2kVisualizerTest(unittest.TestCase):
             "bench_grasp_joint_values": np.asarray(bench_joints, dtype=np.float32),
             "bench_joint_limit_clip_delta": np.asarray(clip_deltas, dtype=np.float32),
             "energy_terms": energies,
+            "table_contract": {
+                "enabled": True,
+                "geometry": "infinite_plane",
+                "clearance_margin": 0.005,
+                "optimization_hard_clearance": 0.002,
+                "hard_clearance": 0.0,
+                "palm_proxy": {
+                    "type": "box",
+                    "center": [0.0, 0.0, -0.07],
+                    "half_extents": [0.045, 0.035, 0.08],
+                },
+            },
+            "table_plane_world": self.record.table_plane_world.astype(np.float32),
+            "table_plane_object": self.record.table_plane_object.astype(np.float32),
+            "optimizer_min_table_clearance": np.array([0.02, 0.03], dtype=np.float32),
+            "optimizer_exact_min_table_clearance": np.array([0.018, 0.028], dtype=np.float32),
+            "trajectory_min_table_clearance": np.array([0.01, 0.02], dtype=np.float32),
+            "stage_min_table_clearance": np.array(
+                [[0.01, 0.012, 0.015], [0.02, 0.022, 0.025]], dtype=np.float32
+            ),
+            "trajectory_table_clearance": np.array(
+                [[0.01, 0.012, 0.015], [0.02, 0.022, 0.025]], dtype=np.float32
+            ),
+            "initializer": {
+                "attempts": np.array([1, 2], dtype=np.int32),
+                "lift_distance": np.array([0.01, 0.02], dtype=np.float32),
+                "rejection_counts": {
+                    "anchor_below_plane": np.array([0, 1], dtype=np.int32)
+                },
+            },
+            "export_contract": {
+                "policy": "spatial_fixed_joint_delta_v2",
+                "fixed_joint_delta": 0.1,
+                "pregrasp_distance": 0.0,
+                "trajectory_frames_per_segment": 2,
+            },
         }
         grasp_path = self.output_root / "graspdata" / (self.scene_id + "_grasp.npy")
         raw_path = self.output_root / "raw" / (self.scene_id + ".npy")
@@ -168,6 +209,12 @@ class DGN2kVisualizerTest(unittest.TestCase):
             "step_size": np.array([0.2, 0.1, 0.05], dtype=np.float32),
             "accepted_count_cumulative": np.array(
                 [[0, 0], [1, 0], [2, 1]], dtype=np.int64
+            ),
+            "table_min_clearance": np.array(
+                [[0.04, 0.05], [0.03, 0.04], [0.02, 0.03]], dtype=np.float32
+            ),
+            "table_rejected_count_cumulative": np.array(
+                [[0, 0], [1, 0], [1, 2]], dtype=np.int64
             ),
         }
         for offset, name in enumerate(ENERGY_NAMES):
@@ -207,6 +254,10 @@ class DGN2kVisualizerTest(unittest.TestCase):
         self.assertEqual(len(three_pose.hands), 3)
         self.assertEqual(len(trace.hands), 3)
         self.assertEqual(trace.contact_points.shape, (4, 3))
+        self.assertIsNotNone(three_pose.table_mesh)
+        self.assertAlmostEqual(
+            float(three_pose.table_mesh.vertices[:4, 2].max()), 0.0
+        )
 
     def test_exact_object_mesh_scale_pose_and_world_hand_transform(self):
         loaded = DGN2kOutputIndex(self.output_root, self.asset_root).load(self.scene_id)
@@ -220,6 +271,7 @@ class DGN2kVisualizerTest(unittest.TestCase):
         np.testing.assert_allclose(geometry.palm_pose_wxyz[:3], [1.2, 2.0, 3.0])
         self.assertEqual(geometry.diagnostics["accepted_count_cumulative"], 2)
         self.assertEqual(geometry.diagnostics["accepted_since_previous_checkpoint"], 1)
+        self.assertAlmostEqual(geometry.diagnostics["table_min_clearance"], 0.02)
 
     def test_trace_unavailable_is_explicit_and_three_pose_still_loads(self):
         trace_path = self.output_root / "trace" / (self.scene_id + ".npz")

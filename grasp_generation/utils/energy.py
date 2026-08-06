@@ -7,7 +7,20 @@ Description: energy functions
 import torch
 
 
-def cal_energy(hand_model, object_model, w_dis=100.0, w_pen=100.0, w_spen=10.0, w_joints=1.0, verbose=False):
+def cal_energy(
+    hand_model,
+    object_model,
+    w_dis=100.0,
+    w_pen=100.0,
+    w_spen=10.0,
+    w_joints=1.0,
+    w_tpen=0.0,
+    table_plane_parameters=None,
+    table_clearance_margin=0.005,
+    table_smoothing=0.002,
+    include_table_term=False,
+    verbose=False,
+):
     
     # E_dis
     batch_size, n_contact, _ = hand_model.contact_points.shape
@@ -41,7 +54,27 @@ def cal_energy(hand_model, object_model, w_dis=100.0, w_pen=100.0, w_spen=10.0, 
     # E_spen
     E_spen = hand_model.self_penetration()
 
-    if verbose:
-        return E_fc + w_dis * E_dis + w_pen * E_pen + w_spen * E_spen + w_joints * E_joints, E_fc, E_dis, E_pen, E_spen, E_joints
+    # E_tpen. The DGN2k adapter explicitly opts into this seventh term so
+    # upstream free-space callers retain their original return contract.
+    if include_table_term:
+        if table_plane_parameters is None:
+            E_tpen = torch.zeros_like(E_fc)
+            hand_model.last_table_sampled_min_clearance = torch.zeros_like(E_fc)
+        else:
+            E_tpen, _ = hand_model.table_penetration_energy(
+                table_plane_parameters,
+                margin=table_clearance_margin,
+                smoothing=table_smoothing,
+            )
     else:
-        return E_fc + w_dis * E_dis + w_pen * E_pen + w_spen * E_spen + w_joints * E_joints
+        E_tpen = None
+
+    energy = E_fc + w_dis * E_dis + w_pen * E_pen + w_spen * E_spen + w_joints * E_joints
+    if include_table_term:
+        energy = energy + w_tpen * E_tpen
+    if verbose:
+        values = (energy, E_fc, E_dis, E_pen, E_spen, E_joints)
+        if include_table_term:
+            values += (E_tpen,)
+        return values
+    return energy

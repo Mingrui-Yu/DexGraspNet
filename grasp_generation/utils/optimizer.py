@@ -90,7 +90,7 @@ class Annealing:
 
         return s
 
-    def accept_step(self, energy, new_energy):
+    def accept_step(self, energy, new_energy, force_reject=None):
         """
         Accept / reject updates using annealing
         
@@ -106,6 +106,13 @@ class Annealing:
 
         alpha = torch.rand(batch_size, dtype=torch.float, device=self.device)
         accept = alpha < torch.exp((energy - new_energy) / temperature)
+        if force_reject is not None:
+            force_reject = torch.as_tensor(
+                force_reject, dtype=torch.bool, device=self.device
+            )
+            if force_reject.shape != accept.shape:
+                raise ValueError("force_reject must match the energy batch shape")
+            accept = accept & (~force_reject)
 
         with torch.no_grad():
             reject = ~accept

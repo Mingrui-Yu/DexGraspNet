@@ -9,8 +9,10 @@ import numpy as np
 from .contracts import DEX_SHADOW_JOINT_NAMES, matrix_to_quaternion_wxyz
 
 
-TRACE_SCHEMA_VERSION = "dexgraspnet.dgn2k.trace.v1"
-TRACE_ENERGY_NAMES = ("energy", "E_fc", "E_dis", "E_pen", "E_spen", "E_joints")
+TRACE_SCHEMA_VERSION = "dexgraspnet.dgn2k.trace.v2"
+TRACE_ENERGY_NAMES = (
+    "energy", "E_fc", "E_dis", "E_pen", "E_spen", "E_joints", "E_tpen"
+)
 
 
 class TraceValidationError(ValueError):
@@ -35,8 +37,8 @@ def estimate_trace_bytes(n_iter, cadence, candidate_count, n_contact):
     if candidate_count < 1 or n_contact < 1:
         raise ValueError("candidate_count and n_contact must be positive")
     count = len(checkpoint_steps(n_iter, cadence))
-    per_candidate = (31 + len(TRACE_ENERGY_NAMES)) * np.dtype(np.float32).itemsize
-    per_candidate += (n_contact + 1) * np.dtype(np.int64).itemsize
+    per_candidate = (32 + len(TRACE_ENERGY_NAMES)) * np.dtype(np.float32).itemsize
+    per_candidate += (n_contact + 2) * np.dtype(np.int64).itemsize
     per_checkpoint = candidate_count * per_candidate
     per_checkpoint += np.dtype(np.int64).itemsize + 2 * np.dtype(np.float32).itemsize
     return count * per_checkpoint
@@ -63,6 +65,8 @@ class OptimizationTraceRecorder:
     _temperature: list = field(default_factory=list)
     _step_size: list = field(default_factory=list)
     _accepted_count: list = field(default_factory=list)
+    _table_min_clearance: list = field(default_factory=list)
+    _table_rejected_count: list = field(default_factory=list)
 
     def __post_init__(self):
         self._checkpoint_steps = set(checkpoint_steps(self.n_iter, self.cadence))
@@ -80,6 +84,8 @@ class OptimizationTraceRecorder:
         temperature,
         step_size,
         accepted_count_cumulative,
+        table_min_clearance,
+        table_rejected_count_cumulative,
     ):
         """Record one post-accept checkpoint."""
         step = int(step)
@@ -101,6 +107,12 @@ class OptimizationTraceRecorder:
         self._accepted_count.append(
             _as_numpy(accepted_count_cumulative, np.int64).copy()
         )
+        self._table_min_clearance.append(
+            _as_numpy(table_min_clearance, np.float32).copy()
+        )
+        self._table_rejected_count.append(
+            _as_numpy(table_rejected_count_cumulative, np.int64).copy()
+        )
 
     def finalize(self):
         """Return a validated dictionary ready for ``np.savez``."""
@@ -115,6 +127,12 @@ class OptimizationTraceRecorder:
             "step_size": np.asarray(self._step_size, dtype=np.float32),
             "accepted_count_cumulative": np.asarray(
                 self._accepted_count, dtype=np.int64
+            ),
+            "table_min_clearance": np.asarray(
+                self._table_min_clearance, dtype=np.float32
+            ),
+            "table_rejected_count_cumulative": np.asarray(
+                self._table_rejected_count, dtype=np.int64
             ),
         }
         for name in TRACE_ENERGY_NAMES:
@@ -135,6 +153,8 @@ def slice_trace(trace, start, end):
         "hand_pose_object_rot6d",
         "contact_point_indices",
         "accepted_count_cumulative",
+        "table_min_clearance",
+        "table_rejected_count_cumulative",
     ) + TRACE_ENERGY_NAMES
     for name in candidate_fields:
         sliced[name] = np.asarray(trace[name])[:, start:end].copy()
@@ -234,6 +254,29 @@ def validate_trace(trace, candidate_count=None, n_contact=None, expected_n_iter=
         raise TraceValidationError(
             "trace.accepted_count_cumulative must be non-decreasing int64"
         )
+    table_clearance = _require_array(
+        trace,
+        "table_min_clearance",
+        (checkpoint_count, inferred_candidates),
+        "f",
+    )
+    if table_clearance.dtype != np.float32:
+        raise TraceValidationError("trace.table_min_clearance must use float32")
+    table_rejected = _require_array(
+        trace,
+        "table_rejected_count_cumulative",
+        (checkpoint_count, inferred_candidates),
+        "iu",
+    )
+    if (
+        table_rejected.dtype != np.int64
+        or np.any(table_rejected < 0)
+        or np.any(table_rejected[0] != 0)
+        or np.any(np.diff(table_rejected, axis=0) < 0)
+    ):
+        raise TraceValidationError(
+            "trace.table_rejected_count_cumulative must be non-decreasing int64"
+        )
     for name in TRACE_ENERGY_NAMES:
         value = _require_array(
             trace, name, (checkpoint_count, inferred_candidates), "f"
@@ -275,6 +318,15 @@ def validate_trace(trace, candidate_count=None, n_contact=None, expected_n_iter=
                 raise TraceValidationError(
                     "final trace {} does not match raw final energy".format(name)
                 )
+        if not np.allclose(
+            np.asarray(trace["table_min_clearance"])[-1],
+            np.asarray(raw["optimizer_min_table_clearance"]),
+            rtol=0.0,
+            atol=1e-6,
+        ):
+            raise TraceValidationError(
+                "final trace table_min_clearance does not match raw output"
+            )
     return trace
 
 

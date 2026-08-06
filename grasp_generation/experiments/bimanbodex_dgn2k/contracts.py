@@ -98,6 +98,8 @@ class SceneRecord:
     mesh_path: Path
     scale: float
     object_pose_wxyz: np.ndarray
+    table_plane_world: np.ndarray
+    table_plane_object: np.ndarray
     scene_sha256: str
     mesh_sha256: str
 
@@ -112,6 +114,14 @@ class SceneRecord:
             "mesh_sha256": self.mesh_sha256,
             "scale": self.scale,
             "object_pose_wxyz": self.object_pose_wxyz.tolist(),
+            "table_plane_world": (
+                self.table_plane_world.tolist()
+                if self.table_plane_world is not None else None
+            ),
+            "table_plane_object": (
+                self.table_plane_object.tolist()
+                if self.table_plane_object is not None else None
+            ),
         }
 
 
@@ -132,6 +142,54 @@ def _relative_to(path, parent):
         return path.relative_to(parent)
     except ValueError:
         raise ValueError("{} is outside {}".format(path, parent))
+
+
+def plane_world_to_object(plane_world, object_pose_wxyz):
+    """Transform a normalized world plane into the object frame.
+
+    Planes use ``n.dot(x) + d >= 0`` for the collision-free half-space.
+    The offset is a translation contract and must not be multiplied by the
+    object mesh scale.
+    """
+    plane_world = np.asarray(plane_world, dtype=np.float64).reshape(-1)
+    if plane_world.shape != (4,) or not np.all(np.isfinite(plane_world)):
+        raise ValueError("world plane must contain four finite values")
+    normal_world = plane_world[:3]
+    normal_norm = np.linalg.norm(normal_world)
+    if not np.isclose(normal_norm, 1.0, rtol=0.0, atol=1e-6):
+        raise ValueError("world plane normal must be normalized")
+    transform = pose_wxyz_to_matrix(object_pose_wxyz)
+    normal_object = np.matmul(transform[:3, :3].T, normal_world)
+    offset_object = float(np.dot(normal_world, transform[:3, 3]) + plane_world[3])
+    return np.concatenate((normal_object, [offset_object]))
+
+
+def _load_table_plane(scene_config, scene_path):
+    """Load the scene table as an infinite collision plane in world space."""
+    scene = scene_config.get("scene")
+    table = scene.get("table") if isinstance(scene, dict) else None
+    if table is None:
+        return None
+    if not isinstance(table, dict) or table.get("type") != "plane":
+        raise ValueError("scene table must use type=plane: {}".format(scene_path))
+    pose = np.asarray(table.get("pose"), dtype=np.float64).reshape(-1)
+    if pose.shape != (7,) or not np.all(np.isfinite(pose)):
+        raise ValueError("table pose must be finite [xyz, qw, qx, qy, qz]: {}".format(scene_path))
+    quaternion_norm = np.linalg.norm(pose[3:])
+    if not np.isclose(quaternion_norm, 1.0, rtol=0.0, atol=1e-5):
+        raise ValueError("table quaternion is not normalized: {}".format(scene_path))
+    pose = pose.copy()
+    pose[3:] /= quaternion_norm
+    normal_local = np.asarray(table.get("size"), dtype=np.float64).reshape(-1)
+    if normal_local.shape != (3,) or not np.all(np.isfinite(normal_local)):
+        raise ValueError("table plane size must contain a finite normal: {}".format(scene_path))
+    normal_norm = np.linalg.norm(normal_local)
+    if normal_norm <= 0.0:
+        raise ValueError("table plane normal cannot be zero: {}".format(scene_path))
+    normal_local = normal_local / normal_norm
+    normal_world = np.matmul(quaternion_wxyz_to_matrix(pose[3:]), normal_local)
+    offset_world = -float(np.dot(normal_world, pose[:3]))
+    return np.concatenate((normal_world, [offset_world]))
 
 
 def load_scene_record(scene_path, scene_root, stored_scene_prefix):
@@ -196,6 +254,11 @@ def load_scene_record(scene_path, scene_root, stored_scene_prefix):
     pose = pose.copy()
     pose[3:] /= quaternion_norm
 
+    table_plane_world = _load_table_plane(scene_config, scene_path)
+    table_plane_object = None
+    if table_plane_world is not None:
+        table_plane_object = plane_world_to_object(table_plane_world, pose)
+
     stored_scene_path = stored_scene_prefix.rstrip("/") + "/" + relative_path.as_posix()
     return SceneRecord(
         scene_id=scene_id,
@@ -205,6 +268,8 @@ def load_scene_record(scene_path, scene_root, stored_scene_prefix):
         mesh_path=mesh_path,
         scale=float(scale[0]),
         object_pose_wxyz=pose,
+        table_plane_world=table_plane_world,
+        table_plane_object=table_plane_object,
         scene_sha256=sha256_file(scene_path),
         mesh_sha256=sha256_file(mesh_path),
     )
@@ -405,11 +470,75 @@ def fixed_joint_delta_v1(grasp_qpos, delta=0.1):
     return np.stack((pregrasp, grasp_qpos.copy(), squeeze), axis=0)
 
 
+def spatial_fixed_joint_delta_v2(grasp_qpos, delta=0.1, pregrasp_distance=0.08):
+    """Add a spatial approach offset while preserving the three-stage shape."""
+    if not np.isfinite(pregrasp_distance) or pregrasp_distance < 0.0:
+        raise ValueError("pregrasp distance must be finite and non-negative")
+    stages = fixed_joint_delta_v1(grasp_qpos, delta=delta)
+    rotation = quaternion_wxyz_to_matrix(stages[1, 3:7])
+    approach_direction = rotation[:, 2]
+    stages[0, :3] -= float(pregrasp_distance) * approach_direction
+    return stages
+
+
+def _slerp_wxyz(first, second, fraction):
+    first = np.asarray(first, dtype=np.float64)
+    second = np.asarray(second, dtype=np.float64)
+    first = first / np.linalg.norm(first)
+    second = second / np.linalg.norm(second)
+    dot = float(np.dot(first, second))
+    if dot < 0.0:
+        second = -second
+        dot = -dot
+    dot = np.clip(dot, -1.0, 1.0)
+    if dot > 0.9995:
+        result = first + float(fraction) * (second - first)
+        return result / np.linalg.norm(result)
+    angle = np.arccos(dot)
+    denominator = np.sin(angle)
+    return (
+        np.sin((1.0 - float(fraction)) * angle) / denominator * first
+        + np.sin(float(fraction) * angle) / denominator * second
+    )
+
+
+def interpolate_bench_stages(stages, frames_per_segment=11):
+    """Interpolate every pregrasp-to-grasp-to-squeeze trajectory frame.
+
+    Returns:
+        A ``[2 * frames_per_segment - 1, 29]`` array and the three stage
+        indices within that array.
+    """
+    stages = np.asarray(stages, dtype=np.float64)
+    expected = (3, 7 + len(BENCH_SHADOW_JOINT_NAMES))
+    if stages.shape != expected or not np.all(np.isfinite(stages)):
+        raise ValueError("stages must be a finite array with shape {}".format(expected))
+    if (
+        not isinstance(frames_per_segment, int)
+        or isinstance(frames_per_segment, bool)
+        or frames_per_segment < 2
+    ):
+        raise ValueError("frames_per_segment must be an integer of at least two")
+    frames = []
+    for segment_index in range(2):
+        start = stages[segment_index]
+        end = stages[segment_index + 1]
+        for frame_index in range(frames_per_segment):
+            if segment_index and frame_index == 0:
+                continue
+            fraction = frame_index / float(frames_per_segment - 1)
+            frame = (1.0 - fraction) * start + fraction * end
+            frame[3:7] = _slerp_wxyz(start[3:7], end[3:7], fraction)
+            frames.append(frame)
+    return np.asarray(frames), (0, frames_per_segment - 1, 2 * frames_per_segment - 2)
+
+
 def make_bench_candidate(
     object_pose_wxyz,
     hand_pose_object_wxyz,
     dex_joint_values,
     delta=0.1,
+    pregrasp_distance=0.0,
     return_metadata=False,
 ):
     """Build one Bench candidate with pregrasp, grasp, and squeeze stages."""
@@ -417,13 +546,16 @@ def make_bench_candidate(
     bench_joints, clip_delta = dex_to_bench_joints(
         dex_joint_values, return_clip_delta=True
     )
-    stages = fixed_joint_delta_v1(
-        np.concatenate((world_hand_pose, bench_joints)), delta=delta
+    stages = spatial_fixed_joint_delta_v2(
+        np.concatenate((world_hand_pose, bench_joints)),
+        delta=delta,
+        pregrasp_distance=pregrasp_distance,
     )
     if return_metadata:
         return stages, {
             "bench_grasp_joint_values": bench_joints,
             "bench_joint_limit_clip_delta": clip_delta,
+            "pregrasp_distance": float(pregrasp_distance),
         }
     return stages
 
