@@ -64,7 +64,7 @@ def load_config(path):
     """Load the checked-in JSON configuration."""
     with Path(path).open("r", encoding="utf-8") as stream:
         config = json.load(stream)
-    if config.get("schema_version") != "dexgraspnet.dgn2k.config.v3":
+    if config.get("schema_version") != "dexgraspnet.dgn2k.config.v4":
         raise ValueError("unsupported config schema_version")
     return config
 

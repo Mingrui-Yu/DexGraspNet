@@ -450,7 +450,7 @@ def bench_to_dex_joints(bench_joint_values):
 
 
 def fixed_joint_delta_v1(grasp_qpos, delta=0.1):
-    """Create pregrasp/grasp/squeeze poses using the fixed joint delta policy."""
+    """Create three finger stages while keeping the wrist pose exactly fixed."""
     grasp_qpos = np.asarray(grasp_qpos, dtype=np.float64)
     expected = 7 + len(BENCH_SHADOW_JOINT_NAMES)
     if grasp_qpos.shape != (expected,):
@@ -468,17 +468,6 @@ def fixed_joint_delta_v1(grasp_qpos, delta=0.1):
         pregrasp[index] = np.clip(grasp_qpos[index] - delta, lower, upper)
         squeeze[index] = np.clip(grasp_qpos[index] + delta, lower, upper)
     return np.stack((pregrasp, grasp_qpos.copy(), squeeze), axis=0)
-
-
-def spatial_fixed_joint_delta_v2(grasp_qpos, delta=0.1, pregrasp_distance=0.08):
-    """Add a spatial approach offset while preserving the three-stage shape."""
-    if not np.isfinite(pregrasp_distance) or pregrasp_distance < 0.0:
-        raise ValueError("pregrasp distance must be finite and non-negative")
-    stages = fixed_joint_delta_v1(grasp_qpos, delta=delta)
-    rotation = quaternion_wxyz_to_matrix(stages[1, 3:7])
-    approach_direction = rotation[:, 2]
-    stages[0, :3] -= float(pregrasp_distance) * approach_direction
-    return stages
 
 
 def _slerp_wxyz(first, second, fraction):
@@ -528,7 +517,12 @@ def interpolate_bench_stages(stages, frames_per_segment=11):
                 continue
             fraction = frame_index / float(frames_per_segment - 1)
             frame = (1.0 - fraction) * start + fraction * end
-            frame[3:7] = _slerp_wxyz(start[3:7], end[3:7], fraction)
+            if np.array_equal(start[:3], end[:3]):
+                frame[:3] = start[:3]
+            if np.array_equal(start[3:7], end[3:7]):
+                frame[3:7] = start[3:7]
+            else:
+                frame[3:7] = _slerp_wxyz(start[3:7], end[3:7], fraction)
             frames.append(frame)
     return np.asarray(frames), (0, frames_per_segment - 1, 2 * frames_per_segment - 2)
 
@@ -538,24 +532,20 @@ def make_bench_candidate(
     hand_pose_object_wxyz,
     dex_joint_values,
     delta=0.1,
-    pregrasp_distance=0.0,
     return_metadata=False,
 ):
-    """Build one Bench candidate with pregrasp, grasp, and squeeze stages."""
+    """Build one Bench candidate whose three stages share one wrist pose."""
     world_hand_pose = compose_world_hand_pose(object_pose_wxyz, hand_pose_object_wxyz)
     bench_joints, clip_delta = dex_to_bench_joints(
         dex_joint_values, return_clip_delta=True
     )
-    stages = spatial_fixed_joint_delta_v2(
-        np.concatenate((world_hand_pose, bench_joints)),
-        delta=delta,
-        pregrasp_distance=pregrasp_distance,
+    stages = fixed_joint_delta_v1(
+        np.concatenate((world_hand_pose, bench_joints)), delta=delta
     )
     if return_metadata:
         return stages, {
             "bench_grasp_joint_values": bench_joints,
             "bench_joint_limit_clip_delta": clip_delta,
-            "pregrasp_distance": float(pregrasp_distance),
         }
     return stages
 

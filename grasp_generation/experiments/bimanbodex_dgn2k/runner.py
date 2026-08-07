@@ -192,10 +192,19 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
     )
     if robot_pose.dtype != np.float32:
         raise SceneOutputValidationError("artifact.robot_pose must use float32")
+    stage_wrist_poses = robot_pose[0, :, :, :7]
+    if not np.array_equal(stage_wrist_poses[:, 0], stage_wrist_poses[:, 1]):
+        raise SceneOutputValidationError(
+            "artifact pregrasp and grasp wrist poses must be exactly identical"
+        )
+    if not np.array_equal(stage_wrist_poses[:, 1], stage_wrist_poses[:, 2]):
+        raise SceneOutputValidationError(
+            "artifact grasp and squeeze wrist poses must be exactly identical"
+        )
 
     if not isinstance(raw, dict):
         raise SceneOutputValidationError("raw output must be a dictionary")
-    if raw.get("schema_version") != "dexgraspnet.dgn2k.raw.v3":
+    if raw.get("schema_version") != "dexgraspnet.dgn2k.raw.v4":
         raise SceneOutputValidationError("raw output has an unsupported schema_version")
     if raw.get("scene_id") != record.scene_id:
         raise SceneOutputValidationError("raw scene_id does not match the scene record")
@@ -225,18 +234,43 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
     }
     if deprecated_raw_fields.intersection(raw):
         raise SceneOutputValidationError(
-            "raw v3 cannot contain deprecated table clearance fields"
+            "raw v4 cannot contain deprecated table clearance fields"
         )
     if {
         "clearance_margin",
         "optimization_hard_clearance",
     }.intersection(table_contract):
         raise SceneOutputValidationError(
-            "raw v3 table_contract cannot contain deprecated synthesis constraints"
+            "raw v4 table_contract cannot contain deprecated synthesis constraints"
         )
     export_contract = raw.get("export_contract")
     if not isinstance(export_contract, dict):
         raise SceneOutputValidationError("raw export_contract must be a dictionary")
+    expected_export_fields = {
+        "policy",
+        "fixed_joint_delta",
+        "trajectory_frames_per_segment",
+    }
+    if set(export_contract) != expected_export_fields:
+        raise SceneOutputValidationError(
+            "raw export_contract must contain exactly {}".format(
+                sorted(expected_export_fields)
+            )
+        )
+    if export_contract.get("policy") != "fixed_joint_delta_v1":
+        raise SceneOutputValidationError(
+            "raw export policy must be fixed_joint_delta_v1"
+        )
+    fixed_joint_delta = export_contract.get("fixed_joint_delta")
+    if (
+        not isinstance(fixed_joint_delta, (int, float))
+        or isinstance(fixed_joint_delta, bool)
+        or not np.isfinite(fixed_joint_delta)
+        or fixed_joint_delta < 0.0
+    ):
+        raise SceneOutputValidationError(
+            "raw export fixed_joint_delta must be finite and non-negative"
+        )
     frames_per_segment = export_contract.get("trajectory_frames_per_segment")
     if (
         not isinstance(frames_per_segment, int)
@@ -366,8 +400,7 @@ def validate_scene_outputs(record, artifact, raw, candidate_count):
                 record.object_pose_wxyz,
                 validated_arrays["hand_pose_object_wxyz"][candidate_index],
                 validated_arrays["dex_joint_values"][candidate_index],
-                delta=float(export_contract["fixed_joint_delta"]),
-                pregrasp_distance=float(export_contract["pregrasp_distance"]),
+                delta=float(fixed_joint_delta),
             )
         )
     _require_allclose(
@@ -531,8 +564,8 @@ def _config_namespace(config):
 
 def _validate_run_config(config):
     """Validate write-affecting config values before creating an output root."""
-    if config.get("schema_version") != "dexgraspnet.dgn2k.config.v3":
-        raise ValueError("config must use dexgraspnet.dgn2k.config.v3")
+    if config.get("schema_version") != "dexgraspnet.dgn2k.config.v4":
+        raise ValueError("config must use dexgraspnet.dgn2k.config.v4")
     generation = config.get("generation")
     output = config.get("output")
     if not isinstance(generation, dict) or not isinstance(output, dict):
@@ -570,7 +603,7 @@ def _validate_run_config(config):
         }.intersection(initialization)
         if deprecated_initialization:
             raise ValueError(
-                "config v3 cannot contain legacy tabletop initializer fields: {}".format(
+                "config v4 cannot contain legacy tabletop initializer fields: {}".format(
                     sorted(deprecated_initialization)
                 )
             )
@@ -628,7 +661,7 @@ def _table_config(config):
     }.intersection(table)
     if deprecated_table:
         raise ValueError(
-            "config v3 cannot contain legacy tabletop synthesis fields: {}".format(
+            "config v4 cannot contain legacy tabletop synthesis fields: {}".format(
                 sorted(deprecated_table)
             )
         )
@@ -672,9 +705,12 @@ def _export_config(config):
     export = config.get("export")
     if not isinstance(export, dict):
         raise ValueError("export config must be a dictionary")
-    distance = _finite_number(
-        export.get("pregrasp_distance", 0.0), "export.pregrasp_distance", 0.0
-    )
+    if "pregrasp_distance" in export:
+        raise ValueError(
+            "export.pregrasp_distance is incompatible with the fixed-wrist contract"
+        )
+    if export.get("policy") != "fixed_joint_delta_v1":
+        raise ValueError("export.policy must be fixed_joint_delta_v1")
     fixed_joint_delta = _finite_number(
         export.get("fixed_joint_delta"), "export.fixed_joint_delta", 0.0
     )
@@ -682,8 +718,8 @@ def _export_config(config):
     if not isinstance(frames, int) or isinstance(frames, bool) or frames < 2:
         raise ValueError("export.trajectory_frames_per_segment must be at least two")
     return {
+        "policy": "fixed_joint_delta_v1",
         "fixed_joint_delta": fixed_joint_delta,
-        "pregrasp_distance": distance,
         "trajectory_frames_per_segment": frames,
     }
 
@@ -1102,12 +1138,7 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
                     record.object_pose_wxyz,
                     final_object_pose,
                     final_pose_numpy[candidate_index, 9:],
-                    delta=config["export"]["fixed_joint_delta"],
-                    pregrasp_distance=(
-                        export_config["pregrasp_distance"]
-                        if table_config["enabled"]
-                        else 0.0
-                    ),
+                    delta=export_config["fixed_joint_delta"],
                     return_metadata=True,
                 )
                 candidates.append(candidate)
@@ -1146,7 +1177,7 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
                     (batch_size, frame_count), dtype=np.bool_
                 )
             raw = {
-                "schema_version": "dexgraspnet.dgn2k.raw.v3",
+                "schema_version": "dexgraspnet.dgn2k.raw.v4",
                 "scene_id": record.scene_id,
                 "scale": record.scale,
                 "dex_joint_names": list(DEX_SHADOW_JOINT_NAMES),
@@ -1225,17 +1256,8 @@ def synthesize_group(scene_records, config, device, group_seed, generation_root)
                     },
                 },
                 "export_contract": {
-                    "policy": (
-                        "spatial_fixed_joint_delta_v2"
-                        if table_config["enabled"]
-                        else "fixed_joint_delta_v1"
-                    ),
-                    "fixed_joint_delta": float(config["export"]["fixed_joint_delta"]),
-                    "pregrasp_distance": (
-                        export_config["pregrasp_distance"]
-                        if table_config["enabled"]
-                        else 0.0
-                    ),
+                    "policy": export_config["policy"],
+                    "fixed_joint_delta": export_config["fixed_joint_delta"],
                     "trajectory_frames_per_segment": export_config[
                         "trajectory_frames_per_segment"
                     ],
@@ -1303,7 +1325,7 @@ def run_generation(indexed_scene_records, config, output_root, device, allow_dir
     output_root.mkdir(parents=True)
     _atomic_json(output_root / "resolved_config.json", config)
     manifest = {
-        "schema_version": "dexgraspnet.dgn2k.run.v3",
+        "schema_version": "dexgraspnet.dgn2k.run.v4",
         "status": "running",
         "started_at": utc_now(),
         "finished_at": None,
@@ -1341,7 +1363,7 @@ def run_generation(indexed_scene_records, config, output_root, device, allow_dir
         "table": _table_config(config),
         "bench_validation": {
             "status": "deferred",
-            "reason": "Issue #36 preserves the public Bench artifact; simulator validation is deferred",
+            "reason": "Producer export validation is complete; Bench simulation is a separate integration gate",
         },
     }
     _atomic_json(output_root / "run_manifest.json", manifest)

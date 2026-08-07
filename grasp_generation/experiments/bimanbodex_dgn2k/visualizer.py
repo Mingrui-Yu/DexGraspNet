@@ -138,6 +138,47 @@ def _validate_artifact(artifact, scene_id):
     return robot_pose
 
 
+def _validate_legacy_raw_v3_for_viewer(record, artifact, raw, candidate_count):
+    """Validate the raw v3 fields needed for read-only historical viewing."""
+    if raw.get("schema_version") != "dexgraspnet.dgn2k.raw.v3":
+        raise VisualizerContractError("legacy viewer input must use raw v3")
+    if raw.get("scene_id") != record.scene_id:
+        raise VisualizerContractError("legacy raw scene_id does not match the scene")
+    if artifact.get("scene_path") != [record.stored_scene_path]:
+        raise VisualizerContractError("legacy artifact scene_path does not match the scene")
+    scale = np.asarray(raw.get("scale"))
+    if (
+        scale.shape != ()
+        or not np.issubdtype(scale.dtype, np.number)
+        or not np.isfinite(scale).item()
+        or not np.isclose(float(scale), record.scale, rtol=0.0, atol=1e-8)
+    ):
+        raise VisualizerContractError("legacy raw scale does not match the scene")
+    numeric_fields = {
+        "stage_diagnostic_min_table_clearance": (candidate_count, 3),
+        "trajectory_diagnostic_min_table_clearance": (candidate_count,),
+    }
+    for name, shape in numeric_fields.items():
+        value = np.asarray(raw.get(name))
+        if value.shape != shape or not np.all(np.isfinite(value)):
+            raise VisualizerContractError(
+                "legacy raw {} must be finite with shape {}".format(name, shape)
+            )
+    penetration = np.asarray(
+        raw.get("trajectory_diagnostic_has_table_penetration")
+    )
+    if penetration.shape != (candidate_count,) or penetration.dtype != np.bool_:
+        raise VisualizerContractError(
+            "legacy raw trajectory penetration flags are invalid"
+        )
+    initializer = raw.get("initializer")
+    attempts = np.asarray(
+        initializer.get("attempts") if isinstance(initializer, dict) else None
+    )
+    if attempts.shape != (candidate_count,) or np.any(attempts < 1):
+        raise VisualizerContractError("legacy raw initializer attempts are invalid")
+
+
 class DGN2kOutputIndex:
     """Read-only index over ``graspdata/raw/trace`` and exact DGN2k assets."""
 
@@ -222,7 +263,12 @@ class DGN2kOutputIndex:
         artifact = _load_pickled_dict(entry.grasp_path, "grasp artifact")
         robot_pose = _validate_artifact(artifact, scene_id)
         raw = _load_pickled_dict(entry.raw_path, "raw artifact")
-        validate_scene_outputs(entry.record, artifact, raw, robot_pose.shape[1])
+        if raw.get("schema_version") == "dexgraspnet.dgn2k.raw.v3":
+            _validate_legacy_raw_v3_for_viewer(
+                entry.record, artifact, raw, robot_pose.shape[1]
+            )
+        else:
+            validate_scene_outputs(entry.record, artifact, raw, robot_pose.shape[1])
         trace = None
         if entry.trace_path.is_file():
             trace = load_trace(
@@ -415,7 +461,10 @@ def prepare_three_pose_scene(
         "stage": stage,
         "overlay": bool(overlay),
     }
-    if loaded.raw.get("schema_version") == "dexgraspnet.dgn2k.raw.v3":
+    if loaded.raw.get("schema_version") in {
+        "dexgraspnet.dgn2k.raw.v3",
+        "dexgraspnet.dgn2k.raw.v4",
+    }:
         diagnostics.update(
             {
                 "stage_diagnostic_min_table_clearance": float(

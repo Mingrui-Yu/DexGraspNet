@@ -1,5 +1,5 @@
 {
-  "schema_version": "dexgraspnet.dgn2k.config.v3",
+  "schema_version": "dexgraspnet.dgn2k.config.v4",
   "experiment": "heur_fix_dgn2k_shadow",
   "generation": {
     "candidates_per_scene": 20,
@@ -52,8 +52,7 @@
   "export": {
     "fixed_joint_delta": 0.1,
     "joint_limit_policy": "clip_to_bench_limits_and_record_delta",
-    "policy": "spatial_fixed_joint_delta_v2",
-    "pregrasp_distance": 0.08,
+    "policy": "fixed_joint_delta_v1",
     "trajectory_frames_per_segment": 11,
     "stage_order": [
       "pregrasp",

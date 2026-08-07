@@ -30,7 +30,6 @@ from experiments.bimanbodex_dgn2k.contracts import (  # noqa: E402
     matrix_to_quaternion_wxyz,
     plane_world_to_object,
     quaternion_wxyz_to_matrix,
-    spatial_fixed_joint_delta_v2,
 )
 from scripts.generate_bimanbodex_dgn2k import load_config  # noqa: E402
 
@@ -166,7 +165,7 @@ class BimanBODexDGN2kContractTest(unittest.TestCase):
 
     def test_fixed_joint_delta_only_changes_declared_joints_and_clamps(self):
         grasp = np.zeros(7 + len(BENCH_SHADOW_JOINT_NAMES), dtype=np.float64)
-        grasp[3] = 1.0
+        grasp[:7] = [0.12, -0.34, 0.56, 0.5, -0.5, 0.5, -0.5]
         f_index = 7 + BENCH_SHADOW_JOINT_NAMES.index("rh_FFJ1")
         unchanged_index = 7 + BENCH_SHADOW_JOINT_NAMES.index("rh_FFJ4")
         stages = fixed_joint_delta_v1(grasp)
@@ -176,16 +175,17 @@ class BimanBODexDGN2kContractTest(unittest.TestCase):
         np.testing.assert_array_equal(stages[:, unchanged_index], 0.0)
         np.testing.assert_array_equal(stages[:, :7], np.tile(grasp[:7], (3, 1)))
 
-    def test_spatial_pregrasp_moves_opposite_hand_approach_axis(self):
+    def test_interpolation_preserves_fixed_wrist_at_every_frame(self):
         grasp = np.zeros(7 + len(BENCH_SHADOW_JOINT_NAMES), dtype=np.float64)
-        grasp[3] = 1.0
-        stages = spatial_fixed_joint_delta_v2(grasp, pregrasp_distance=0.08)
-        np.testing.assert_allclose(stages[0, :3], [0.0, 0.0, -0.08])
-        np.testing.assert_allclose(stages[1:, :3], 0.0)
+        grasp[:7] = [0.12, -0.34, 0.56, 0.5, -0.5, 0.5, -0.5]
+        stages = fixed_joint_delta_v1(grasp)
         frames, stage_indices = interpolate_bench_stages(stages, frames_per_segment=3)
         self.assertEqual(frames.shape, (5, 29))
         self.assertEqual(stage_indices, (0, 2, 4))
-        np.testing.assert_allclose(frames[list(stage_indices)], stages)
+        np.testing.assert_array_equal(frames[list(stage_indices)], stages)
+        np.testing.assert_array_equal(
+            frames[:, :7], np.tile(grasp[:7], (len(frames), 1))
+        )
 
     def test_world_plane_transform_does_not_apply_object_scale(self):
         half_angle = np.pi / 4.0
@@ -238,7 +238,7 @@ class BimanBODexDGN2kContractTest(unittest.TestCase):
         self.assertEqual(config["optimizer"]["w_spen"], 10.0)
         self.assertEqual(config["optimizer"]["w_joints"], 1.0)
         self.assertEqual(config["optimizer"]["w_tpen"], 40.0)
-        self.assertEqual(config["schema_version"], "dexgraspnet.dgn2k.config.v3")
+        self.assertEqual(config["schema_version"], "dexgraspnet.dgn2k.config.v4")
         self.assertEqual(config["initialization"]["angle_upper"], np.pi / 4.0)
         self.assertEqual(config["initialization"]["max_retries"], 1024)
         self.assertEqual(config["table"]["geometry"], "infinite_plane")
@@ -251,13 +251,14 @@ class BimanBODexDGN2kContractTest(unittest.TestCase):
         self.assertNotIn("clearance_margin", config["table"])
         self.assertNotIn("optimization_hard_clearance", config["table"])
         self.assertNotIn("surface_samples", config["table"])
-        self.assertEqual(config["export"]["policy"], "spatial_fixed_joint_delta_v2")
+        self.assertEqual(config["export"]["policy"], "fixed_joint_delta_v1")
+        self.assertNotIn("pregrasp_distance", config["export"])
         self.assertEqual(config["trace"], {"enabled": False, "cadence": 100})
 
-    def test_cli_config_loader_rejects_pre_parity_schema(self):
+    def test_cli_config_loader_rejects_fixed_wrist_predecessor_schema(self):
         config_path = self.root / "legacy_config.json"
         config_path.write_text(
-            json.dumps({"schema_version": "dexgraspnet.dgn2k.config.v2"}),
+            json.dumps({"schema_version": "dexgraspnet.dgn2k.config.v3"}),
             encoding="utf-8",
         )
         with self.assertRaisesRegex(ValueError, "unsupported config schema_version"):

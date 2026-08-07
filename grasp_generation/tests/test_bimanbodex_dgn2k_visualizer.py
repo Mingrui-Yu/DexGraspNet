@@ -136,7 +136,7 @@ class DGN2kVisualizerTest(unittest.TestCase):
             for offset, name in enumerate(ENERGY_NAMES)
         }
         raw = {
-            "schema_version": "dexgraspnet.dgn2k.raw.v3",
+            "schema_version": "dexgraspnet.dgn2k.raw.v4",
             "scene_id": self.scene_id,
             "scale": self.record.scale,
             "dex_joint_names": list(DEX_SHADOW_JOINT_NAMES),
@@ -193,9 +193,8 @@ class DGN2kVisualizerTest(unittest.TestCase):
                 },
             },
             "export_contract": {
-                "policy": "spatial_fixed_joint_delta_v2",
+                "policy": "fixed_joint_delta_v1",
                 "fixed_joint_delta": 0.1,
-                "pregrasp_distance": 0.0,
                 "trajectory_frames_per_segment": 2,
             },
         }
@@ -303,6 +302,31 @@ class DGN2kVisualizerTest(unittest.TestCase):
             ]
         )
         self.assertEqual(geometry.diagnostics["initializer_attempts"], 1)
+
+    def test_three_pose_viewer_keeps_raw_v3_outputs_read_only_compatible(self):
+        grasp_path = self.output_root / "graspdata" / (self.scene_id + "_grasp.npy")
+        raw_path = self.output_root / "raw" / (self.scene_id + ".npy")
+        artifact = np.load(str(grasp_path), allow_pickle=True).item()
+        artifact["robot_pose"][0, :, 0, 2] -= np.float32(0.08)
+        np.save(str(grasp_path), artifact, allow_pickle=True)
+        raw = np.load(str(raw_path), allow_pickle=True).item()
+        raw["schema_version"] = "dexgraspnet.dgn2k.raw.v3"
+        raw["export_contract"] = {
+            "policy": "spatial_fixed_joint_delta_v2",
+            "fixed_joint_delta": 0.1,
+            "pregrasp_distance": 0.08,
+            "trajectory_frames_per_segment": 2,
+        }
+        np.save(str(raw_path), raw, allow_pickle=True)
+
+        loaded = DGN2kOutputIndex(self.output_root, self.asset_root).load(self.scene_id)
+        geometry = prepare_three_pose_scene(
+            loaded, FakeHandBuilder(), 0, stage="pregrasp"
+        )
+        self.assertAlmostEqual(
+            geometry.diagnostics["trajectory_diagnostic_min_table_clearance"],
+            0.01,
+        )
 
     def test_trace_unavailable_is_explicit_and_three_pose_still_loads(self):
         trace_path = self.output_root / "trace" / (self.scene_id + ".npz")
