@@ -9,7 +9,7 @@ import numpy as np
 from .contracts import DEX_SHADOW_JOINT_NAMES, matrix_to_quaternion_wxyz
 
 
-TRACE_SCHEMA_VERSION = "dexgraspnet.dgn2k.trace.v2"
+TRACE_SCHEMA_VERSION = "dexgraspnet.dgn2k.trace.v3"
 TRACE_ENERGY_NAMES = (
     "energy", "E_fc", "E_dis", "E_pen", "E_spen", "E_joints", "E_tpen"
 )
@@ -38,7 +38,7 @@ def estimate_trace_bytes(n_iter, cadence, candidate_count, n_contact):
         raise ValueError("candidate_count and n_contact must be positive")
     count = len(checkpoint_steps(n_iter, cadence))
     per_candidate = (32 + len(TRACE_ENERGY_NAMES)) * np.dtype(np.float32).itemsize
-    per_candidate += (n_contact + 2) * np.dtype(np.int64).itemsize
+    per_candidate += (n_contact + 1) * np.dtype(np.int64).itemsize
     per_checkpoint = candidate_count * per_candidate
     per_checkpoint += np.dtype(np.int64).itemsize + 2 * np.dtype(np.float32).itemsize
     return count * per_checkpoint
@@ -65,8 +65,7 @@ class OptimizationTraceRecorder:
     _temperature: list = field(default_factory=list)
     _step_size: list = field(default_factory=list)
     _accepted_count: list = field(default_factory=list)
-    _table_min_clearance: list = field(default_factory=list)
-    _table_rejected_count: list = field(default_factory=list)
+    _synthesis_min_table_clearance: list = field(default_factory=list)
 
     def __post_init__(self):
         self._checkpoint_steps = set(checkpoint_steps(self.n_iter, self.cadence))
@@ -84,8 +83,7 @@ class OptimizationTraceRecorder:
         temperature,
         step_size,
         accepted_count_cumulative,
-        table_min_clearance,
-        table_rejected_count_cumulative,
+        synthesis_min_table_clearance,
     ):
         """Record one post-accept checkpoint."""
         step = int(step)
@@ -107,11 +105,8 @@ class OptimizationTraceRecorder:
         self._accepted_count.append(
             _as_numpy(accepted_count_cumulative, np.int64).copy()
         )
-        self._table_min_clearance.append(
-            _as_numpy(table_min_clearance, np.float32).copy()
-        )
-        self._table_rejected_count.append(
-            _as_numpy(table_rejected_count_cumulative, np.int64).copy()
+        self._synthesis_min_table_clearance.append(
+            _as_numpy(synthesis_min_table_clearance, np.float32).copy()
         )
 
     def finalize(self):
@@ -128,11 +123,8 @@ class OptimizationTraceRecorder:
             "accepted_count_cumulative": np.asarray(
                 self._accepted_count, dtype=np.int64
             ),
-            "table_min_clearance": np.asarray(
-                self._table_min_clearance, dtype=np.float32
-            ),
-            "table_rejected_count_cumulative": np.asarray(
-                self._table_rejected_count, dtype=np.int64
+            "synthesis_min_table_clearance": np.asarray(
+                self._synthesis_min_table_clearance, dtype=np.float32
             ),
         }
         for name in TRACE_ENERGY_NAMES:
@@ -153,8 +145,7 @@ def slice_trace(trace, start, end):
         "hand_pose_object_rot6d",
         "contact_point_indices",
         "accepted_count_cumulative",
-        "table_min_clearance",
-        "table_rejected_count_cumulative",
+        "synthesis_min_table_clearance",
     ) + TRACE_ENERGY_NAMES
     for name in candidate_fields:
         sliced[name] = np.asarray(trace[name])[:, start:end].copy()
@@ -203,6 +194,14 @@ def validate_trace(trace, candidate_count=None, n_contact=None, expected_n_iter=
     schema = np.asarray(trace.get("schema_version"))
     if schema.shape != () or str(schema.item()) != TRACE_SCHEMA_VERSION:
         raise TraceValidationError("trace has an unsupported schema_version")
+    deprecated_fields = {
+        "table_min_clearance",
+        "table_rejected_count_cumulative",
+    }.intersection(trace)
+    if deprecated_fields:
+        raise TraceValidationError(
+            "trace v3 cannot contain deprecated table constraint fields"
+        )
 
     steps = np.asarray(trace.get("steps"))
     if steps.ndim != 1 or steps.size < 1 or steps.dtype.kind not in "iu":
@@ -254,28 +253,15 @@ def validate_trace(trace, candidate_count=None, n_contact=None, expected_n_iter=
         raise TraceValidationError(
             "trace.accepted_count_cumulative must be non-decreasing int64"
         )
-    table_clearance = _require_array(
+    synthesis_clearance = _require_array(
         trace,
-        "table_min_clearance",
+        "synthesis_min_table_clearance",
         (checkpoint_count, inferred_candidates),
         "f",
     )
-    if table_clearance.dtype != np.float32:
-        raise TraceValidationError("trace.table_min_clearance must use float32")
-    table_rejected = _require_array(
-        trace,
-        "table_rejected_count_cumulative",
-        (checkpoint_count, inferred_candidates),
-        "iu",
-    )
-    if (
-        table_rejected.dtype != np.int64
-        or np.any(table_rejected < 0)
-        or np.any(table_rejected[0] != 0)
-        or np.any(np.diff(table_rejected, axis=0) < 0)
-    ):
+    if synthesis_clearance.dtype != np.float32:
         raise TraceValidationError(
-            "trace.table_rejected_count_cumulative must be non-decreasing int64"
+            "trace.synthesis_min_table_clearance must use float32"
         )
     for name in TRACE_ENERGY_NAMES:
         value = _require_array(
@@ -319,13 +305,13 @@ def validate_trace(trace, candidate_count=None, n_contact=None, expected_n_iter=
                     "final trace {} does not match raw final energy".format(name)
                 )
         if not np.allclose(
-            np.asarray(trace["table_min_clearance"])[-1],
-            np.asarray(raw["optimizer_min_table_clearance"]),
+            np.asarray(trace["synthesis_min_table_clearance"])[-1],
+            np.asarray(raw["optimizer_synthesis_min_table_clearance"]),
             rtol=0.0,
             atol=1e-6,
         ):
             raise TraceValidationError(
-                "final trace table_min_clearance does not match raw output"
+                "final trace synthesis_min_table_clearance does not match raw output"
             )
     return trace
 

@@ -32,6 +32,7 @@ from experiments.bimanbodex_dgn2k.contracts import (  # noqa: E402
     quaternion_wxyz_to_matrix,
     spatial_fixed_joint_delta_v2,
 )
+from scripts.generate_bimanbodex_dgn2k import load_config  # noqa: E402
 
 
 class BimanBODexDGN2kContractTest(unittest.TestCase):
@@ -224,7 +225,7 @@ class BimanBODexDGN2kContractTest(unittest.TestCase):
 
     def test_checked_in_config_matches_upstream_defaults(self):
         config_path = GENERATION_ROOT / "configs" / "bimanbodex_dgn2k_default.json"
-        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config = load_config(config_path)
         self.assertEqual(config["generation"]["candidates_per_scene"], 20)
         self.assertEqual(config["generation"]["n_contact"], 4)
         self.assertEqual(config["generation"]["seed"], 1)
@@ -237,11 +238,30 @@ class BimanBODexDGN2kContractTest(unittest.TestCase):
         self.assertEqual(config["optimizer"]["w_spen"], 10.0)
         self.assertEqual(config["optimizer"]["w_joints"], 1.0)
         self.assertEqual(config["optimizer"]["w_tpen"], 40.0)
-        self.assertEqual(config["schema_version"], "dexgraspnet.dgn2k.config.v2")
+        self.assertEqual(config["schema_version"], "dexgraspnet.dgn2k.config.v3")
+        self.assertEqual(config["initialization"]["angle_upper"], np.pi / 4.0)
+        self.assertEqual(config["initialization"]["max_retries"], 1024)
         self.assertEqual(config["table"]["geometry"], "infinite_plane")
         self.assertTrue(config["table"]["enabled"])
+        self.assertEqual(config["table"]["synthesis_policy"], "upstream_table_v1")
+        self.assertEqual(
+            config["table"]["diagnostics_policy"],
+            "full_hand_proxy_record_only",
+        )
+        self.assertNotIn("clearance_margin", config["table"])
+        self.assertNotIn("optimization_hard_clearance", config["table"])
+        self.assertNotIn("surface_samples", config["table"])
         self.assertEqual(config["export"]["policy"], "spatial_fixed_joint_delta_v2")
         self.assertEqual(config["trace"], {"enabled": False, "cadence": 100})
+
+    def test_cli_config_loader_rejects_pre_parity_schema(self):
+        config_path = self.root / "legacy_config.json"
+        config_path.write_text(
+            json.dumps({"schema_version": "dexgraspnet.dgn2k.config.v2"}),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "unsupported config schema_version"):
+            load_config(config_path)
 
 
 if __name__ == "__main__":

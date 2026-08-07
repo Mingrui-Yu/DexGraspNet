@@ -7,10 +7,8 @@ Description: Class HandModel
 
 import os
 import json
-import math
 import numpy as np
 import torch
-import torch.nn.functional as F
 from utils.rot6d import robust_compute_rotation_matrix_from_ortho6d
 import pytorch_kinematics as pk
 import plotly.graph_objects as go
@@ -18,6 +16,20 @@ import pytorch3d.structures
 import pytorch3d.ops
 import trimesh as tm
 from torchsdf import index_vertices_by_faces, compute_sdf
+
+
+UPSTREAM_TABLE_EXCLUDED_LINKS = frozenset(
+    (
+        'robot0:forearm',
+        'robot0:wrist_child',
+        'robot0:ffknuckle_child',
+        'robot0:mfknuckle_child',
+        'robot0:rfknuckle_child',
+        'robot0:lfknuckle_child',
+        'robot0:thbase_child',
+        'robot0:thhub_child',
+    )
+)
 
 
 def allocate_surface_samples(areas, total_samples, minimum_per_link=0):
@@ -259,7 +271,7 @@ class HandModel:
         self.global_rotation = None
         self.current_status = None
         self.contact_points = None
-        self.last_table_sampled_min_clearance = None
+        self.last_table_synthesis_min_clearance = None
 
     def set_parameters(self, hand_pose, contact_point_indices=None):
         """
@@ -398,50 +410,61 @@ class HandModel:
         points = self.palm_proxy_surface_points.unsqueeze(0).expand(batch_size, -1, -1)
         return points @ self.global_rotation.transpose(1, 2) + self.global_translation.unsqueeze(1)
 
-    def table_penetration_energy(self, plane_parameters, margin=0.005, smoothing=0.002):
-        """Return smooth-margin table energy and sampled minimum clearance.
+    def cal_dis_plane(self, plane_parameters):
+        """Return upstream per-link signed distances to normalized planes.
 
-        Energy is a sum of normalized smooth maximum penetrations, one per
-        collision link plus the palm-fixed proxy. This avoids biasing the
-        objective toward large links while retaining gradients near the most
-        violating point on each link.
+        The collision-free half-space is ``n.dot(x) + d >= 0``. Link coverage
+        and mesh/capsule distance calculations match the official DexGraspNet
+        ``table`` branch; richer full-hand geometry is reserved for diagnostics.
+
+        Args:
+            plane_parameters: Object-frame planes with shape ``[B, 4]``.
+
+        Returns:
+            Signed minimum distances with shape ``[B, n_included_links]``.
         """
-        if not np.isfinite(margin) or margin < 0.0:
-            raise ValueError("table margin must be finite and non-negative")
-        if not np.isfinite(smoothing) or smoothing <= 0.0:
-            raise ValueError("table smoothing must be positive and finite")
         plane_parameters = torch.as_tensor(
             plane_parameters, dtype=torch.float, device=self.device
         )
         batch_size = self.global_translation.shape[0]
         if plane_parameters.shape != (batch_size, 4):
             raise ValueError("plane_parameters must have shape [B, 4]")
-        energies = []
-        minima = []
-
-        def accumulate(points):
-            clearance = (
-                points * plane_parameters[:, None, :3]
-            ).sum(dim=-1) + plane_parameters[:, None, 3]
-            minima.append(clearance.min(dim=1).values)
-            scaled_depth = (float(margin) - clearance) / float(smoothing)
-            log_mean_exp = torch.logsumexp(scaled_depth, dim=1) - math.log(
-                clearance.shape[1]
-            )
-            energies.append(float(smoothing) * F.softplus(log_mean_exp))
-
+        distances = []
         for link_name in self.mesh:
-            points = self.mesh[link_name]['surface_points']
-            if points.shape[0]:
-                accumulate(self._points_in_hand_frame(link_name, points))
-        proxy_points = self._proxy_points_in_hand_frame()
-        if proxy_points is not None:
-            accumulate(proxy_points)
-        if not energies:
-            raise ValueError("table energy requires sampled hand or proxy geometry")
-        minimum = torch.stack(minima, dim=1).min(dim=1).values
-        self.last_table_sampled_min_clearance = minimum
-        return torch.stack(energies, dim=1).sum(dim=1), minimum
+            if link_name in UPSTREAM_TABLE_EXCLUDED_LINKS:
+                continue
+            if 'geom_param' not in self.mesh[link_name]:
+                vertices = self._points_in_hand_frame(
+                    link_name, self.mesh[link_name]['vertices']
+                )
+                distance = (
+                    vertices * plane_parameters[:, None, :3]
+                ).sum(dim=2) + plane_parameters[:, None, 3]
+                distances.append(distance.min(dim=1).values)
+                continue
+
+            height = float(self.mesh[link_name]['geom_param'][1]) * 2.0
+            radius = float(self.mesh[link_name]['geom_param'][0])
+            endpoints = torch.tensor(
+                [[0.0, 0.0, 0.0], [0.0, 0.0, height]],
+                dtype=torch.float,
+                device=self.device,
+            )
+            endpoints = self._points_in_hand_frame(link_name, endpoints)
+            distance = (
+                endpoints * plane_parameters[:, None, :3]
+            ).sum(dim=2) + plane_parameters[:, None, 3]
+            distances.append(distance.min(dim=1).values - radius)
+        if not distances:
+            raise ValueError("upstream table energy requires included hand links")
+        return torch.stack(distances, dim=1)
+
+    def upstream_table_penetration_energy(self, plane_parameters):
+        """Return the official zero-margin L1 table penetration energy."""
+        distances = self.cal_dis_plane(plane_parameters)
+        minimum = distances.min(dim=1).values
+        self.last_table_synthesis_min_clearance = minimum
+        return torch.relu(-distances).sum(dim=1), minimum
 
     def table_min_clearance(self, plane_parameters, proxy_only=False):
         """Return the hard minimum clearance over collision-mesh vertices."""

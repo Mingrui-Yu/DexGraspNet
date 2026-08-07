@@ -37,6 +37,7 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.candidate_count = 2
         self.config = {
+            "schema_version": "dexgraspnet.dgn2k.config.v3",
             "generation": {
                 "candidates_per_scene": self.candidate_count,
                 "max_total_batch_size": 4,
@@ -98,7 +99,7 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
 
         artifact = make_bimanbodex_artifact(candidates, record.stored_scene_path)
         raw = {
-            "schema_version": "dexgraspnet.dgn2k.raw.v2",
+            "schema_version": "dexgraspnet.dgn2k.raw.v3",
             "scene_id": record.scene_id,
             "scale": record.scale,
             "dex_joint_names": list(DEX_SHADOW_JOINT_NAMES),
@@ -115,33 +116,33 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
             "table_contract": {
                 "enabled": False,
                 "geometry": "disabled",
-                "clearance_margin": 0.0,
-                "optimization_hard_clearance": -1.0,
+                "synthesis_policy": "disabled",
+                "diagnostics_policy": "disabled",
                 "hard_clearance": -1.0,
                 "export_penetration_policy": "disabled",
                 "palm_proxy": None,
             },
             "table_plane_world": record.table_plane_world.astype(np.float32),
             "table_plane_object": record.table_plane_object.astype(np.float32),
-            "optimizer_min_table_clearance": np.zeros(
+            "optimizer_synthesis_min_table_clearance": np.zeros(
                 self.candidate_count, dtype=np.float32
             ),
-            "optimizer_exact_min_table_clearance": np.zeros(
+            "optimizer_diagnostic_min_table_clearance": np.zeros(
                 self.candidate_count, dtype=np.float32
             ),
-            "trajectory_min_table_clearance": np.zeros(
+            "trajectory_diagnostic_min_table_clearance": np.zeros(
                 self.candidate_count, dtype=np.float32
             ),
-            "stage_min_table_clearance": np.zeros(
+            "stage_diagnostic_min_table_clearance": np.zeros(
                 (self.candidate_count, 3), dtype=np.float32
             ),
-            "trajectory_table_clearance": np.zeros(
+            "trajectory_diagnostic_table_clearance": np.zeros(
                 (self.candidate_count, 5), dtype=np.float32
             ),
-            "trajectory_has_table_penetration": np.zeros(
+            "trajectory_diagnostic_has_table_penetration": np.zeros(
                 self.candidate_count, dtype=np.bool_
             ),
-            "trajectory_frame_has_table_penetration": np.zeros(
+            "trajectory_diagnostic_frame_has_table_penetration": np.zeros(
                 (self.candidate_count, 5), dtype=np.bool_
             ),
             "initializer": {
@@ -260,15 +261,20 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
             {
                 "enabled": True,
                 "geometry": "infinite_plane",
+                "synthesis_policy": "upstream_table_v1",
+                "diagnostics_policy": "full_hand_proxy_record_only",
                 "hard_clearance": 0.0,
                 "export_penetration_policy": "record_only",
             }
         )
-        raw["trajectory_table_clearance"][0, 2] = -0.01
-        raw["trajectory_min_table_clearance"][0] = -0.01
-        raw["stage_min_table_clearance"][0, 1] = -0.01
-        raw["trajectory_frame_has_table_penetration"][0, 2] = True
-        raw["trajectory_has_table_penetration"][0] = True
+        raw["initializer"]["rejection_counts"] = {
+            "angle_above_limit": np.zeros(self.candidate_count, dtype=np.int32)
+        }
+        raw["trajectory_diagnostic_table_clearance"][0, 2] = -0.01
+        raw["trajectory_diagnostic_min_table_clearance"][0] = -0.01
+        raw["stage_diagnostic_min_table_clearance"][0, 1] = -0.01
+        raw["trajectory_diagnostic_frame_has_table_penetration"][0, 2] = True
+        raw["trajectory_diagnostic_has_table_penetration"][0] = True
         config_path = GENERATION_ROOT / "configs" / "bimanbodex_dgn2k_default.json"
         config = json.loads(config_path.read_text(encoding="utf-8"))
         config["generation"]["candidates_per_scene"] = self.candidate_count
@@ -281,10 +287,12 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
 
         self.assertEqual(manifest["status"], "completed")
         statistics = manifest["table_statistics"]
-        self.assertEqual(statistics["export_penetrating_scene_count"], 1)
-        self.assertEqual(statistics["export_penetrating_candidate_count"], 1)
-        self.assertEqual(statistics["export_penetrating_frame_count"], 1)
-        self.assertEqual(statistics["export_checked_frame_count"], 10)
+        self.assertEqual(statistics["export_diagnostic_penetrating_scene_count"], 1)
+        self.assertEqual(
+            statistics["export_diagnostic_penetrating_candidate_count"], 1
+        )
+        self.assertEqual(statistics["export_diagnostic_penetrating_frame_count"], 1)
+        self.assertEqual(statistics["export_diagnostic_checked_frame_count"], 10)
 
     def test_run_generation_records_group_failure_for_every_requested_scene(self):
         records = [self.make_record(1), self.make_record(2)]
@@ -367,7 +375,7 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
                 pose[:, 7] = 1.0
                 self.hand_pose = pose.requires_grad_(True)
                 self.contact_point_indices = torch.zeros((2, 4), dtype=torch.long)
-                self.last_table_sampled_min_clearance = torch.zeros(2)
+                self.last_table_synthesis_min_clearance = torch.zeros(2)
 
         class FakeOptimizer:
             def __init__(self, hand_model):
@@ -390,11 +398,9 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
                 if self.hand_model.hand_pose.grad is not None:
                     self.hand_model.hand_pose.grad.zero_()
 
-            def accept_step(self, energy, new_energy, force_reject=None):
+            def accept_step(self, energy, new_energy):
                 del energy, new_energy
                 accept = torch.tensor([True, False])
-                if force_reject is not None:
-                    accept = accept & (~force_reject)
                 reject = ~accept
                 self.hand_model.hand_pose[reject] = self.old_pose[reject]
                 self.hand_model.contact_point_indices[reject] = self.old_contacts[reject]
@@ -403,14 +409,14 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
         def fake_energy(hand_model, object_model, verbose=True, **weights):
             del object_model, verbose, weights
             total = hand_model.hand_pose[:, 0].square()
-            hand_model.last_table_sampled_min_clearance = (
+            hand_model.last_table_synthesis_min_clearance = (
                 hand_model.hand_pose[:, 0].detach().clone()
             )
             return (total,) + tuple(total * float(index) for index in range(1, 7))
 
         hand_model = FakeHandModel()
         optimizer = FakeOptimizer(hand_model)
-        energies, table_clearance, trace = runner._optimize_hand_model(
+        energies, synthesis_clearance, trace = runner._optimize_hand_model(
             hand_model,
             object(),
             optimizer,
@@ -418,7 +424,6 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
             {},
             1,
             {"enabled": True, "cadence": 1},
-            -1.0,
             torch,
         )
         validate_trace(trace, candidate_count=2, n_contact=4, expected_n_iter=1)
@@ -431,8 +436,12 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
             trace["accepted_count_cumulative"][-1], [1, 0]
         )
         np.testing.assert_allclose(energies[0].detach().cpu().numpy(), [1.0, 0.0])
-        np.testing.assert_allclose(table_clearance.detach().cpu().numpy(), [1.0, 0.0])
-        np.testing.assert_allclose(trace["table_min_clearance"][-1], [1.0, 0.0])
+        np.testing.assert_allclose(
+            synthesis_clearance.detach().cpu().numpy(), [1.0, 0.0]
+        )
+        np.testing.assert_allclose(
+            trace["synthesis_min_table_clearance"][-1], [1.0, 0.0]
+        )
 
     def test_trace_config_rejects_every_step_for_multiple_scenes(self):
         config = copy.deepcopy(self.config)
@@ -472,15 +481,20 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
             {
                 "enabled": True,
                 "geometry": "infinite_plane",
+                "synthesis_policy": "upstream_table_v1",
+                "diagnostics_policy": "full_hand_proxy_record_only",
                 "hard_clearance": 0.0,
                 "export_penetration_policy": "record_only",
             }
         )
-        raw["trajectory_table_clearance"][0, 2] = -0.01
-        raw["trajectory_min_table_clearance"][0] = -0.01
-        raw["stage_min_table_clearance"][0, 1] = -0.01
-        raw["trajectory_frame_has_table_penetration"][0, 2] = True
-        raw["trajectory_has_table_penetration"][0] = True
+        raw["initializer"]["rejection_counts"] = {
+            "angle_above_limit": np.zeros(self.candidate_count, dtype=np.int32)
+        }
+        raw["trajectory_diagnostic_table_clearance"][0, 2] = -0.01
+        raw["trajectory_diagnostic_min_table_clearance"][0] = -0.01
+        raw["stage_diagnostic_min_table_clearance"][0, 1] = -0.01
+        raw["trajectory_diagnostic_frame_has_table_penetration"][0, 2] = True
+        raw["trajectory_diagnostic_has_table_penetration"][0] = True
         runner.validate_scene_outputs(record, artifact, raw, self.candidate_count)
 
     def test_validate_scene_outputs_rejects_inconsistent_penetration_flags(self):
@@ -490,11 +504,16 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
             {
                 "enabled": True,
                 "geometry": "infinite_plane",
+                "synthesis_policy": "upstream_table_v1",
+                "diagnostics_policy": "full_hand_proxy_record_only",
                 "hard_clearance": 0.0,
                 "export_penetration_policy": "record_only",
             }
         )
-        raw["trajectory_has_table_penetration"][0] = True
+        raw["initializer"]["rejection_counts"] = {
+            "angle_above_limit": np.zeros(self.candidate_count, dtype=np.int32)
+        }
+        raw["trajectory_diagnostic_has_table_penetration"][0] = True
         with self.assertRaisesRegex(
             runner.SceneOutputValidationError, "penetration flags"
         ):
@@ -506,6 +525,66 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
         config["table"]["export_penetration_policy"] = "reject"
         with self.assertRaisesRegex(ValueError, "must be record_only"):
             runner._validate_run_config(config)
+
+    def test_table_config_requires_versioned_synthesis_and_diagnostic_policies(self):
+        config_path = GENERATION_ROOT / "configs" / "bimanbodex_dgn2k_default.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        invalid_synthesis = copy.deepcopy(config)
+        invalid_synthesis["table"]["synthesis_policy"] = "sampled_margin_v2"
+        with self.assertRaisesRegex(ValueError, "must be upstream_table_v1"):
+            runner._validate_run_config(invalid_synthesis)
+        invalid_diagnostics = copy.deepcopy(config)
+        invalid_diagnostics["table"]["diagnostics_policy"] = "reject"
+        with self.assertRaisesRegex(
+            ValueError, "must be full_hand_proxy_record_only"
+        ):
+            runner._validate_run_config(invalid_diagnostics)
+
+    def test_table_config_requires_upstream_angle_and_positive_retry_guard(self):
+        config_path = GENERATION_ROOT / "configs" / "bimanbodex_dgn2k_default.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        invalid_angle = copy.deepcopy(config)
+        invalid_angle["initialization"]["angle_upper"] = 0.0
+        with self.assertRaisesRegex(ValueError, "greater than 0.0"):
+            runner._validate_run_config(invalid_angle)
+        invalid_retries = copy.deepcopy(config)
+        invalid_retries["initialization"]["max_retries"] = 0
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            runner._validate_run_config(invalid_retries)
+
+    def test_config_v3_rejects_legacy_tabletop_synthesis_knobs(self):
+        config_path = GENERATION_ROOT / "configs" / "bimanbodex_dgn2k_default.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        legacy_initializer = copy.deepcopy(config)
+        legacy_initializer["initialization"]["minimum_clearance"] = 0.01
+        with self.assertRaisesRegex(ValueError, "legacy tabletop initializer"):
+            runner._validate_run_config(legacy_initializer)
+        legacy_table = copy.deepcopy(config)
+        legacy_table["table"]["clearance_margin"] = 0.005
+        with self.assertRaisesRegex(ValueError, "legacy tabletop synthesis"):
+            runner._validate_run_config(legacy_table)
+
+    def test_raw_v3_rejects_nonzero_initializer_lift(self):
+        record = self.make_record(1)
+        artifact, raw = self.make_outputs(record)
+        raw["table_contract"].update(
+            {
+                "enabled": True,
+                "geometry": "infinite_plane",
+                "synthesis_policy": "upstream_table_v1",
+                "diagnostics_policy": "full_hand_proxy_record_only",
+                "hard_clearance": 0.0,
+                "export_penetration_policy": "record_only",
+            }
+        )
+        raw["initializer"]["rejection_counts"] = {
+            "angle_above_limit": np.zeros(self.candidate_count, dtype=np.int32)
+        }
+        raw["initializer"]["lift_distance"][0] = 0.01
+        with self.assertRaisesRegex(
+            runner.SceneOutputValidationError, "lift_distance must be zero"
+        ):
+            runner.validate_scene_outputs(record, artifact, raw, self.candidate_count)
 
 
 if __name__ == "__main__":

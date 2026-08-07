@@ -16,8 +16,6 @@ def cal_energy(
     w_joints=1.0,
     w_tpen=0.0,
     table_plane_parameters=None,
-    table_clearance_margin=0.005,
-    table_smoothing=0.002,
     include_table_term=False,
     verbose=False,
 ):
@@ -59,12 +57,10 @@ def cal_energy(
     if include_table_term:
         if table_plane_parameters is None:
             E_tpen = torch.zeros_like(E_fc)
-            hand_model.last_table_sampled_min_clearance = torch.zeros_like(E_fc)
+            hand_model.last_table_synthesis_min_clearance = torch.zeros_like(E_fc)
         else:
-            E_tpen, _ = hand_model.table_penetration_energy(
-                table_plane_parameters,
-                margin=table_clearance_margin,
-                smoothing=table_smoothing,
+            E_tpen, _ = hand_model.upstream_table_penetration_energy(
+                table_plane_parameters
             )
     else:
         E_tpen = None

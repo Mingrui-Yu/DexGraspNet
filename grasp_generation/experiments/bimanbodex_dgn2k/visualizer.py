@@ -415,25 +415,26 @@ def prepare_three_pose_scene(
         "stage": stage,
         "overlay": bool(overlay),
     }
-    if loaded.raw.get("schema_version") == "dexgraspnet.dgn2k.raw.v2":
+    if loaded.raw.get("schema_version") == "dexgraspnet.dgn2k.raw.v3":
         diagnostics.update(
             {
-                "stage_min_table_clearance": float(
-                    loaded.raw["stage_min_table_clearance"][
+                "stage_diagnostic_min_table_clearance": float(
+                    loaded.raw["stage_diagnostic_min_table_clearance"][
                         candidate_index, active_index
                     ]
                 ),
-                "trajectory_min_table_clearance": float(
-                    loaded.raw["trajectory_min_table_clearance"][candidate_index]
+                "trajectory_diagnostic_min_table_clearance": float(
+                    loaded.raw["trajectory_diagnostic_min_table_clearance"][
+                        candidate_index
+                    ]
                 ),
-                "trajectory_has_table_penetration": bool(
-                    loaded.raw["trajectory_has_table_penetration"][candidate_index]
+                "trajectory_diagnostic_has_table_penetration": bool(
+                    loaded.raw["trajectory_diagnostic_has_table_penetration"][
+                        candidate_index
+                    ]
                 ),
                 "initializer_attempts": int(
                     loaded.raw["initializer"]["attempts"][candidate_index]
-                ),
-                "initializer_lift_distance": float(
-                    loaded.raw["initializer"]["lift_distance"][candidate_index]
                 ),
             }
         )
@@ -545,11 +546,8 @@ def prepare_trace_scene(
         diagnostics[name] = float(
             loaded.trace[name][checkpoint_index, candidate_index]
         )
-    diagnostics["table_min_clearance"] = float(
-        loaded.trace["table_min_clearance"][checkpoint_index, candidate_index]
-    )
-    diagnostics["table_rejected_count_cumulative"] = int(
-        loaded.trace["table_rejected_count_cumulative"][
+    diagnostics["synthesis_min_table_clearance"] = float(
+        loaded.trace["synthesis_min_table_clearance"][
             checkpoint_index, candidate_index
         ]
     )
@@ -637,19 +635,22 @@ class DGN2kViserApp:
                     "Legend: pregrasp **blue**, grasp **green**, squeeze **orange**.",
                 ]
             )
-            if "stage_min_table_clearance" in values:
+            if "stage_diagnostic_min_table_clearance" in values:
                 lines.extend(
                     [
-                        "- Stage / trajectory table clearance: `{:.7g}` / `{:.7g}` m".format(
-                            values["stage_min_table_clearance"],
-                            values["trajectory_min_table_clearance"],
+                        "- Full-hand diagnostic stage / trajectory clearance: `{:.7g}` / `{:.7g}` m".format(
+                            values["stage_diagnostic_min_table_clearance"],
+                            values["trajectory_diagnostic_min_table_clearance"],
                         ),
-                        "- Trajectory table penetration: `{}`".format(
-                            "yes" if values["trajectory_has_table_penetration"] else "no"
+                        "- Full-hand diagnostic trajectory penetration: `{}`".format(
+                            "yes"
+                            if values[
+                                "trajectory_diagnostic_has_table_penetration"
+                            ]
+                            else "no"
                         ),
-                        "- Initializer attempts / lift: `{}` / `{:.7g}` m".format(
-                            values["initializer_attempts"],
-                            values["initializer_lift_distance"],
+                        "- Upstream angle-only initializer attempts: `{}`".format(
+                            values["initializer_attempts"]
                         ),
                     ]
                 )
@@ -677,11 +678,8 @@ class DGN2kViserApp:
             lines.extend(
                 [
                     "",
-                    "- Sampled table clearance: `{:.7g}` m".format(
-                        values["table_min_clearance"]
-                    ),
-                    "- Table hard rejections cumulative: `{}`".format(
-                        values["table_rejected_count_cumulative"]
+                    "- Upstream synthesis table clearance: `{:.7g}` m".format(
+                        values["synthesis_min_table_clearance"]
                     ),
                     "",
                     "Legend: current **blue**, initial ghost **gray**, final ghost **green**.",

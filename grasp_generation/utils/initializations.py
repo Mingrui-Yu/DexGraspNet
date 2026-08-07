@@ -113,15 +113,39 @@ def initialize_convex_hull(hand_model, object_model, args):
     hand_model.set_parameters(hand_pose, contact_point_indices)
 
 
-def initialize_table_top(hand_model, object_model, args):
-    """Initialize a bounded batch above scene-provided infinite planes.
+def table_top_angle_acceptance(translation, plane_parameters, angle_upper):
+    """Return the upstream tabletop hand-root angle acceptance mask.
 
-    Sampling retains the upstream convex-hull proposal distribution, then
-    applies safe-hemisphere rejection, a palm-proxy approach prefilter, a
-    complete hand collision check, and a bounded normal-direction lift.
+    Args:
+        translation: Candidate hand-root translations with shape ``[B, 3]``.
+        plane_parameters: Normalized plane parameters with shape ``[B, 4]``.
+        angle_upper: Maximum angle from the collision-free plane normal.
 
     Returns:
-        Per-candidate attempts, lift distances, and rejection counts.
+        A tuple containing the boolean acceptance mask and candidate angles.
+    """
+    if translation.ndim != 2 or translation.shape[1] != 3:
+        raise ValueError("translation must have shape [B, 3]")
+    if plane_parameters.shape != (translation.shape[0], 4):
+        raise ValueError("plane_parameters must have shape [B, 4]")
+    plane_origin = -plane_parameters[:, :3] * plane_parameters[:, 3:]
+    direction = torch.nn.functional.normalize(translation - plane_origin, dim=1)
+    cosine = torch.clamp(
+        (direction * plane_parameters[:, :3]).sum(dim=1), -1.0, 1.0
+    )
+    angle = torch.acos(cosine)
+    return angle < float(angle_upper), angle
+
+
+def initialize_table_top(hand_model, object_model, args):
+    """Initialize grasps using the upstream tabletop angle-only policy.
+
+    The proposal distribution matches the upstream inflated-convex-hull
+    initializer. Scene-provided object-frame planes replace the upstream pose
+    file sampling, and ``max_retries`` is retained only as a fail-fast guard.
+
+    Returns:
+        Per-candidate attempts, zero lift distances, and angle rejection counts.
     """
     device = hand_model.device
     if object_model.table_plane_object_tensor is None:
@@ -134,11 +158,9 @@ def initialize_table_top(hand_model, object_model, args):
     max_retries = int(args.max_retries)
     if max_retries < 1:
         raise ValueError("max_retries must be positive")
-    clearance = float(args.minimum_clearance)
-    pregrasp_distance = float(args.pregrasp_distance)
-    max_lift = min(float(args.max_lift), float(args.max_translation_shift))
-    anchor_min_clearance = float(args.anchor_min_clearance)
-    max_approach_upward_cos = float(args.max_approach_upward_cos)
+    angle_upper = float(args.angle_upper)
+    if not 0.0 < angle_upper <= math.pi:
+        raise ValueError("angle_upper must be within (0, pi]")
 
     joint_angles_mu = torch.tensor(
         [0.1, 0, 0.6, 0, 0, 0, 0.6, 0, -0.1, 0, 0.6, 0,
@@ -170,16 +192,10 @@ def initialize_table_top(hand_model, object_model, args):
     solved = torch.zeros(total_batch_size, dtype=torch.bool, device=device)
     attempts = torch.zeros(total_batch_size, dtype=torch.long, device=device)
     lift_distance = torch.zeros(total_batch_size, dtype=torch.float, device=device)
-    rejection_names = (
-        "anchor_below_plane",
-        "approach_points_upward",
-        "proxy_lift_exceeded",
-        "full_hand_lift_exceeded",
-        "post_lift_clearance",
-    )
     rejection_counts = {
-        name: torch.zeros(total_batch_size, dtype=torch.long, device=device)
-        for name in rejection_names
+        "angle_above_limit": torch.zeros(
+            total_batch_size, dtype=torch.long, device=device
+        )
     }
     z_axis = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float, device=device)
     rotation_hand = torch.tensor(
@@ -279,93 +295,18 @@ def initialize_table_top(hand_model, object_model, args):
                     device=device,
                 )
             candidate_rotation = rotation_global @ rotation_local @ rotation_hand
-            approach_direction = candidate_rotation @ z_axis
             candidate_translation = sampled - distance.unsqueeze(1) * (
                 rotation_global @ rotation_local @ z_axis.reshape(1, 3, 1)
             ).squeeze(2)
             candidate_planes = plane_parameters[indices]
-
-            anchor_clearance = (
-                sampled * candidate_planes[:, :3]
-            ).sum(dim=1) + candidate_planes[:, 3]
-            anchor_ok = anchor_clearance >= anchor_min_clearance
-            rejection_counts["anchor_below_plane"][indices[~anchor_ok]] += 1
-            approach_upward = (
-                approach_direction * candidate_planes[:, :3]
-            ).sum(dim=1)
-            approach_ok = approach_upward <= max_approach_upward_cos
-            rejection_counts["approach_points_upward"][indices[~approach_ok]] += 1
-            eligible = anchor_ok & approach_ok
-            if not eligible.any():
-                continue
-
-            selected = indices[eligible]
-            selected_planes = plane_parameters[selected]
-            selected_rotation = candidate_rotation[eligible]
-            selected_translation = candidate_translation[eligible]
-            selected_pose = torch.cat(
-                [
-                    selected_translation,
-                    selected_rotation.transpose(1, 2)[:, :2].reshape(-1, 6),
-                    joint_angles[selected],
-                ],
-                dim=1,
+            accepted, _ = table_top_angle_acceptance(
+                candidate_translation, candidate_planes, angle_upper
             )
-            hand_model.set_parameters(selected_pose)
-            proxy_grasp = hand_model.table_proxy_min_clearance(selected_planes)
-            full_grasp = hand_model.table_min_clearance(selected_planes)
-            pregrasp_pose = selected_pose.clone()
-            pregrasp_pose[:, :3] -= pregrasp_distance * selected_rotation[:, :, 2]
-            hand_model.set_parameters(pregrasp_pose)
-            proxy_pregrasp = hand_model.table_proxy_min_clearance(selected_planes)
-            full_pregrasp = hand_model.table_min_clearance(selected_planes)
-            proxy_required = torch.clamp(
-                clearance - torch.minimum(proxy_grasp, proxy_pregrasp), min=0.0
-            )
-            full_required = torch.clamp(
-                clearance - torch.minimum(full_grasp, full_pregrasp), min=0.0
-            )
-            proxy_ok = proxy_required <= max_lift
-            full_ok = full_required <= max_lift
-            rejection_counts["proxy_lift_exceeded"][selected[~proxy_ok]] += 1
-            rejection_counts["full_hand_lift_exceeded"][selected[~full_ok]] += 1
-            lift_ok = proxy_ok & full_ok
-            if not lift_ok.any():
-                continue
-
-            accepted_indices = selected[lift_ok]
-            accepted_planes = selected_planes[lift_ok]
-            accepted_rotation = selected_rotation[lift_ok]
-            accepted_translation = selected_translation[lift_ok]
-            accepted_lift = torch.maximum(proxy_required, full_required)[lift_ok]
-            accepted_translation = accepted_translation + (
-                accepted_lift.unsqueeze(1) * accepted_planes[:, :3]
-            )
-            verified_pose = torch.cat(
-                [
-                    accepted_translation,
-                    accepted_rotation.transpose(1, 2)[:, :2].reshape(-1, 6),
-                    joint_angles[accepted_indices],
-                ],
-                dim=1,
-            )
-            hand_model.set_parameters(verified_pose)
-            verified_grasp = hand_model.table_min_clearance(accepted_planes)
-            verified_pregrasp_pose = verified_pose.clone()
-            verified_pregrasp_pose[:, :3] -= (
-                pregrasp_distance * accepted_rotation[:, :, 2]
-            )
-            hand_model.set_parameters(verified_pregrasp_pose)
-            verified_pregrasp = hand_model.table_min_clearance(accepted_planes)
-            verified = torch.minimum(verified_grasp, verified_pregrasp) >= (
-                clearance - 1e-6
-            )
-            rejection_counts["post_lift_clearance"][accepted_indices[~verified]] += 1
-            accepted_indices = accepted_indices[verified]
+            rejection_counts["angle_above_limit"][indices[~accepted]] += 1
+            accepted_indices = indices[accepted]
             if accepted_indices.numel():
-                translation[accepted_indices] = accepted_translation[verified]
-                rotation[accepted_indices] = accepted_rotation[verified]
-                lift_distance[accepted_indices] = accepted_lift[verified]
+                translation[accepted_indices] = candidate_translation[accepted]
+                rotation[accepted_indices] = candidate_rotation[accepted]
                 solved[accepted_indices] = True
 
     if not solved.all():
