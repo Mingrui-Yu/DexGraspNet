@@ -37,7 +37,7 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.candidate_count = 2
         self.config = {
-            "schema_version": "dexgraspnet.dgn2k.config.v3",
+            "schema_version": "dexgraspnet.dgn2k.config.v4",
             "generation": {
                 "candidates_per_scene": self.candidate_count,
                 "max_total_batch_size": 4,
@@ -45,8 +45,8 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
             },
             "output": {"max_output_gib": 1.0},
             "export": {
+                "policy": "fixed_joint_delta_v1",
                 "fixed_joint_delta": 0.1,
-                "pregrasp_distance": 0.0,
                 "trajectory_frames_per_segment": 3,
             },
         }
@@ -99,7 +99,7 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
 
         artifact = make_bimanbodex_artifact(candidates, record.stored_scene_path)
         raw = {
-            "schema_version": "dexgraspnet.dgn2k.raw.v3",
+            "schema_version": "dexgraspnet.dgn2k.raw.v4",
             "scene_id": record.scene_id,
             "scale": record.scale,
             "dex_joint_names": list(DEX_SHADOW_JOINT_NAMES),
@@ -153,7 +153,6 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
             "export_contract": {
                 "policy": "fixed_joint_delta_v1",
                 "fixed_joint_delta": 0.1,
-                "pregrasp_distance": 0.0,
                 "trajectory_frames_per_segment": 3,
             },
         }
@@ -204,6 +203,30 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
                 record, artifact, raw, self.candidate_count
             )
         self.assertEqual(context.exception.invalid_candidate_indices, (1,))
+
+    def test_validate_scene_outputs_rejects_pregrasp_wrist_motion(self):
+        record = self.make_record(1)
+        artifact, raw = self.make_outputs(record)
+        artifact["robot_pose"][0, 1, 0, 0] += np.float32(0.08)
+        with self.assertRaisesRegex(
+            runner.SceneOutputValidationError,
+            "pregrasp and grasp wrist poses must be exactly identical",
+        ):
+            runner.validate_scene_outputs(
+                record, artifact, raw, self.candidate_count
+            )
+
+    def test_validate_scene_outputs_rejects_squeeze_wrist_motion(self):
+        record = self.make_record(1)
+        artifact, raw = self.make_outputs(record)
+        artifact["robot_pose"][0, 0, 2, 3] *= np.float32(-1.0)
+        with self.assertRaisesRegex(
+            runner.SceneOutputValidationError,
+            "grasp and squeeze wrist poses must be exactly identical",
+        ):
+            runner.validate_scene_outputs(
+                record, artifact, raw, self.candidate_count
+            )
 
     def test_run_generation_isolates_invalid_scene_and_preserves_denominator(self):
         valid_record = self.make_record(1)
@@ -474,6 +497,17 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
         git_state.assert_not_called()
         self.assertFalse(output_root.exists())
 
+    def test_export_config_rejects_spatial_pregrasp_policy_and_distance(self):
+        spatial_policy = copy.deepcopy(self.config)
+        spatial_policy["export"]["policy"] = "spatial_fixed_joint_delta_v2"
+        with self.assertRaisesRegex(ValueError, "fixed_joint_delta_v1"):
+            runner._validate_run_config(spatial_policy)
+
+        spatial_distance = copy.deepcopy(self.config)
+        spatial_distance["export"]["pregrasp_distance"] = 0.08
+        with self.assertRaisesRegex(ValueError, "fixed-wrist contract"):
+            runner._validate_run_config(spatial_distance)
+
     def test_validate_scene_outputs_accepts_recorded_table_penetration(self):
         record = self.make_record(1)
         artifact, raw = self.make_outputs(record)
@@ -552,7 +586,7 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "positive integer"):
             runner._validate_run_config(invalid_retries)
 
-    def test_config_v3_rejects_legacy_tabletop_synthesis_knobs(self):
+    def test_config_v4_rejects_legacy_tabletop_synthesis_knobs(self):
         config_path = GENERATION_ROOT / "configs" / "bimanbodex_dgn2k_default.json"
         config = json.loads(config_path.read_text(encoding="utf-8"))
         legacy_initializer = copy.deepcopy(config)
@@ -564,7 +598,7 @@ class BimanBODexDGN2kRunnerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "legacy tabletop synthesis"):
             runner._validate_run_config(legacy_table)
 
-    def test_raw_v3_rejects_nonzero_initializer_lift(self):
+    def test_raw_v4_rejects_nonzero_initializer_lift(self):
         record = self.make_record(1)
         artifact, raw = self.make_outputs(record)
         raw["table_contract"].update(

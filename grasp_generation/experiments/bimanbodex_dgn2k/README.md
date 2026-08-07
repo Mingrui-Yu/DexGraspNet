@@ -26,16 +26,16 @@ only as diagnostics. The original free-space initializer remains available by se
 - Optimization occurs in the object frame. The world plane is transformed with
   `n_O = R_WO^T n_W` and `d_O = n_W.dot(t_WO) + d_W`; `d_O` is never multiplied by object scale.
   Export composes `T_WH = T_WO @ T_OH`, uses `[xyz, qw, qx, qy, qz]`, maps the 22 Shadow joints to
-  Bench `rh_*` order, and emits `spatial_fixed_joint_delta_v2` stages in `pregrasp, grasp, squeeze`
-  order. Pregrasp translates opposite the palm approach axis while the public artifact shape stays
-  unchanged. Mapped joints are clipped to Bench limits; raw Dex values and clip diagnostics remain
-  in the raw/run manifests.
+  Bench `rh_*` order, and emits `fixed_joint_delta_v1` stages in `pregrasp, grasp, squeeze` order.
+  All three stages copy the exact same wrist `[xyz, qw, qx, qy, qz]`; only mapped finger joints
+  change. Mapped joints are clipped to Bench limits; raw Dex values and clip diagnostics remain in
+  the raw/run manifests.
 - Each scene artifact has `robot_pose.shape == [1, 20, 3, 29]` and the existing
   BimanBODex/Bench `scene_path` and `joint_names` fields.
 
 ## Table-aware synthesis
 
-The checked-in `dexgraspnet.dgn2k.config.v3` separates two table policies. The finite
+The checked-in `dexgraspnet.dgn2k.config.v4` separates two table policies. The finite
 2 x 2 x 0.02 m box in the viewer is visualization-only.
 
 `upstream_table_v1` controls synthesis. Initialization preserves the upstream inflated-convex-hull,
@@ -56,20 +56,24 @@ palm-fixed wrist/short-forearm box proxy after optimization and across every int
 frame. This diagnostic geometry is intentionally broader than synthesis geometry and does not feed
 initializer acceptance, `E_tpen`, annealing acceptance, or candidate filtering.
 
-After export clipping and spatial pregrasp construction, every configured interpolation frame from
+After export clipping and fixed-wrist stage construction, every configured interpolation frame from
 pregrasp to grasp to squeeze is rebuilt with the Dex collision hand and proxy in the world frame.
 Frames below `hard_clearance` are recorded as penetration diagnostics and never reject a candidate
-or scene when `export_penetration_policy=record_only`. Raw v3 outputs retain synthesis and diagnostic
+or scene when `export_penetration_policy=record_only`. Raw v4 outputs retain synthesis and diagnostic
 optimizer clearances, all diagnostic trajectory clearances, candidate/per-frame penetration flags,
 stage minima, and initializer diagnostics. The run manifest aggregates penetrating scene, candidate,
 and frame counts.
 
-Raw v3 names the two geometries explicitly:
+Raw v4 names the two geometries explicitly:
 
 - `optimizer_synthesis_min_table_clearance` records the minimum official synthesis-link distance.
 - `optimizer_diagnostic_min_table_clearance` records complete-hand/proxy clearance at the final
   optimizer pose.
 - `stage_diagnostic_*` and `trajectory_diagnostic_*` record complete-hand/proxy export diagnostics.
+
+Raw v3 outputs remain viewer-compatible as historical evidence, but their
+`spatial_fixed_joint_delta_v2` export policy is not accepted for new generation or output
+validation. New fixed-wrist outputs must use a new output root and must not overwrite v3 artifacts.
 
 Because synthesis no longer applies the previous conservative initializer, margin, proxy energy, or
 hard-clearance rejection, full-hand diagnostic penetration counts may increase. That is an expected

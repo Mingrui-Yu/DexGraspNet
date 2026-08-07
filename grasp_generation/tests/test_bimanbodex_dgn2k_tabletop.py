@@ -18,7 +18,7 @@ sys.path.insert(0, str(GENERATION_ROOT))
 from experiments.bimanbodex_dgn2k import runner  # noqa: E402
 from experiments.bimanbodex_dgn2k.contracts import (  # noqa: E402
     BENCH_SHADOW_JOINT_NAMES,
-    spatial_fixed_joint_delta_v2,
+    fixed_joint_delta_v1,
 )
 from utils import initializations  # noqa: E402
 from utils.hand_model import (  # noqa: E402
@@ -259,7 +259,8 @@ class TabletopContractTest(unittest.TestCase):
         grasp = np.zeros(7 + len(BENCH_SHADOW_JOINT_NAMES), dtype=np.float64)
         grasp[2] = 0.05
         grasp[3] = 1.0
-        bad = spatial_fixed_joint_delta_v2(grasp, pregrasp_distance=0.08)
+        bad = fixed_joint_delta_v1(grasp)
+        bad[0, 2] -= 0.08
         (
             trajectory_min,
             stage_min,
@@ -281,7 +282,7 @@ class TabletopContractTest(unittest.TestCase):
         self.assertTrue(bool(frame_has_penetration[0].any()))
 
         grasp[2] = 0.10
-        good = spatial_fixed_joint_delta_v2(grasp, pregrasp_distance=0.08)
+        good = fixed_joint_delta_v1(grasp)
         (
             trajectory_min,
             stage_min,
@@ -298,7 +299,7 @@ class TabletopContractTest(unittest.TestCase):
         )
         self.assertEqual(per_frame.shape, (1, 9))
         self.assertEqual(stage_min.shape, (1, 3))
-        self.assertAlmostEqual(float(trajectory_min[0]), 0.02, places=6)
+        self.assertAlmostEqual(float(trajectory_min[0]), 0.10, places=6)
         self.assertFalse(bool(trajectory_has_penetration[0]))
         self.assertFalse(bool(frame_has_penetration[0].any()))
 
